@@ -1,0 +1,260 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.strings
+import std.testing
+
+fun AdvCompile(t: ^testing.Test, schemaJson: String) -> CompiledSchema {
+	match Compile(schemaJson) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("compile failed: " + e.ToString() + " schema=" + schemaJson)
+			CompiledSchema{}
+		}
+	}
+}
+
+fun AdvExpectCompileKind(t: ^testing.Test, schemaJson: String, kind: SchemaErrorKind, label: String) {
+	match Compile(schemaJson) {
+		.Ok(_) => t.Fail(label + ": expected compile error " + kind.ToString())
+		.Err(e) => t.Assert(e.kind == kind, label + ": expected " + kind.ToString() + " got " + e.ToString())
+	}
+}
+
+@Test
+fun TestAdversarialRemoteRefsAndRefSafety(t: ^testing.Test) {
+	// Remote/SSRF $ref targets are never fetched and are rejected by default.
+	AdvExpectCompileKind(t, "{\"$ref\":\"http://169.254.169.254/latest/meta-data/iam\"}", .UnresolvedRef, "imds http")
+	AdvExpectCompileKind(t, "{\"$ref\":\"http://127.0.0.1:8080/schema.json\"}", .UnresolvedRef, "loopback http")
+	AdvExpectCompileKind(t, "{\"$ref\":\"http://[::1]/schema.json\"}", .UnresolvedRef, "ipv6 loopback")
+	AdvExpectCompileKind(t, "{\"$ref\":\"https://example.com/s.json\"}", .UnresolvedRef, "https")
+	AdvExpectCompileKind(t, "{\"$ref\":\"file:///etc/passwd\"}", .UnresolvedRef, "file scheme")
+	AdvExpectCompileKind(t, "{\"$ref\":\"../other.json\"}", .UnresolvedRef, "relative path")
+	AdvExpectCompileKind(t, "{\"$ref\":\"other.json#/a\"}", .UnresolvedRef, "relative with fragment")
+	AdvExpectCompileKind(t, "{\"$ref\":123}", .InvalidSchema, "non-string ref")
+	AdvExpectCompileKind(t, "{\"$ref\":\"#/$defs/a~2b\"}", .InvalidSchema, "bad pointer escape")
+	AdvExpectCompileKind(t, "{\"type\":\"string\",\"$ref\":\"#/type\"}", .InvalidSchema, "ref to scalar schema value")
+	AdvExpectCompileKind(t, "{\"$defs\":{\"x\":true},\"$ref\":\"#/$defs/x/y\"}", .UnresolvedRef, "pointer through scalar")
+	AdvExpectCompileKind(t, "{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}", .CycleDetected, "defs self cycle")
+	AdvExpectCompileKind(t, "{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/b\"},\"b\":{\"$ref\":\"#/$defs/c\"},\"c\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}", .CycleDetected, "3-cycle")
+	AdvExpectCompileKind(t, "{\"$ref\":\"#/properties/self\",\"properties\":{\"self\":{\"$ref\":\"#/properties/self\"}}}", .CycleDetected, "property self ref")
+
+	// Indirect cycle through a combinator is controlled at runtime (no stack overflow).
+	let combCycle = AdvCompile(t, "{\"$defs\":{\"a\":{\"allOf\":[{\"$ref\":\"#/$defs/a\"}]}},\"$ref\":\"#/$defs/a\"}")
+	match ValidateJson(combCycle, "1") {
+		.Ok(_) => t.Fail("combinator $ref cycle must not validate")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded || e.kind == .CycleDetected, "got " + e.ToString())
+	}
+
+	// Registered remote schema resolution works locally without any network access.
+	var reg = SchemaRegistry.New()
+	t.AssertOk(reg.AddJson("https://example.com/defs.json", "{\"$defs\":{\"n\":{\"type\":\"integer\",\"minimum\":0}}}"))
+	let c = t.AssertOk(CompileWithRegistry("{\"$ref\":\"https://example.com/defs.json#/$defs/n\"}", reg))
+	t.Assert(t.AssertOk(ValidateJson(c, "7")).valid)
+	t.Assert(!t.AssertOk(ValidateJson(c, "-1")).valid)
+	// A different URL stays unresolved even when another URL is registered.
+	match CompileWithRegistry("{\"$ref\":\"https://example.com/other.json\"}", reg) {
+		.Ok(_) => t.Fail("unregistered URL must fail")
+		.Err(e) => t.Assert(e.kind == .UnresolvedRef)
+	}
+}
+
+@Test
+fun TestAdversarialBudgetsBoundaries(t: ^testing.Test) {
+	// maxSchemaBytes: exact limit passes, limit + 1 fails.
+	let schema = "{\"type\":\"string\"}"
+	let len = schema.Len()
+	match CompileWithLimits(schema, SchemaLimits{ maxSchemaBytes: len }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact maxSchemaBytes must pass: " + e.ToString())
+	}
+	match CompileWithLimits(schema, SchemaLimits{ maxSchemaBytes: len - 1 }) {
+		.Ok(_) => t.Fail("maxSchemaBytes-1 must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// maxNodes: root + 2 property nodes = 3; exact passes, limit-1 fails.
+	let objSchema = "{\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"integer\"}}}"
+	match CompileWithLimits(objSchema, SchemaLimits{ maxNodes: 3 }) {
+		.Ok(c) => t.Assert(c.nodes.Len() == 3)
+		.Err(e) => t.Fail("exact maxNodes must pass: " + e.ToString())
+	}
+	match CompileWithLimits(objSchema, SchemaLimits{ maxNodes: 2 }) {
+		.Ok(_) => t.Fail("maxNodes-1 must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// maxRegexBytes: exact limit passes, limit+1 fails.
+	match CompileWithLimits("{\"pattern\":\"abcd\"}", SchemaLimits{ maxRegexBytes: 4 }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact maxRegexBytes must pass: " + e.ToString())
+	}
+	match CompileWithLimits("{\"pattern\":\"abcde\"}", SchemaLimits{ maxRegexBytes: 4 }) {
+		.Ok(_) => t.Fail("maxRegexBytes+1 must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// maxErrors truncation: exactly N errors at limit N, then truncated beyond.
+	let arrC = AdvCompile(t, "{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}")
+	let optsExact = ValidateOptions{ failFast: false; limits: SchemaLimits{ maxErrors: 2 } }
+	let rExact = t.AssertOk(ValidateJsonWith(arrC, "[\"a\",\"b\"]", optsExact))
+	t.Assert(!rExact.valid)
+	t.Equal(rExact.errors.Len(), 2)
+	let rTrunc = t.AssertOk(ValidateJsonWith(arrC, "[\"a\",\"b\",\"c\",\"d\"]", optsExact))
+	t.Assert(!rTrunc.valid)
+	t.Equal(rTrunc.errors.Len(), 2)
+
+	// uniqueItems boundary: 10,000 items accepted for checking; 10,001 rejected as LimitExceeded.
+	let uniqC = AdvCompile(t, "{\"type\":\"array\",\"uniqueItems\":true}")
+	let sb = StringBuilder.New()
+	sb.Append("[")
+	var i = 0
+	for i < 10000 {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.AppendI64(i)
+		i += 1
+	}
+	sb.Append("]")
+	let r10k = t.AssertOk(ValidateJson(uniqC, sb.Build()))
+	t.Assert(r10k.valid, "10,000 unique items must validate under the limit")
+	let sb2 = StringBuilder.New()
+	sb2.Append("[")
+	i = 0
+	for i < 10001 {
+		if i > 0 {
+			sb2.Append(",")
+		}
+		sb2.AppendI64(i)
+		i += 1
+	}
+	sb2.Append("]")
+	match ValidateJson(uniqC, sb2.Build()) {
+		.Ok(_) => t.Fail("10,001 uniqueItems must hit LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// maxRefHops boundary: 64 hops allowed (compile chain of 64 defs), 65 rejected.
+	let okChain = BuildRefChainSchema(63)
+	match Compile(okChain) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("63-hop ref chain must pass: " + e.ToString())
+	}
+	let tooDeepChain = BuildRefChainSchema(64)
+	match Compile(tooDeepChain) {
+		.Ok(_) => t.Fail("64-hop ref chain must exceed maxRefHops=64")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "got " + e.ToString())
+	}
+}
+
+fun BuildRefChainSchema(hops: I64) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("{\"$defs\":{")
+	var i = 0
+	for i < hops {
+		sb.Append("\"d")
+		sb.AppendI64(i)
+		sb.Append("\":{\"$ref\":\"#/$defs/d")
+		sb.AppendI64(i + 1)
+		sb.Append("\"},")
+		i += 1
+	}
+	sb.Append("\"d")
+	sb.AppendI64(hops)
+	sb.Append("\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/d0\"}")
+	sb.Build()
+}
+
+@Test
+fun TestAdversarialNestedDepthAndDuplicateKeys(t: ^testing.Test) {
+	let deep = StringBuilder.New()
+	var i = 0
+	for i < 130 {
+		deep.Append("{\"a\":")
+		i += 1
+	}
+	deep.Append("1")
+	i = 0
+	for i < 130 {
+		deep.Append("}")
+		i += 1
+	}
+	let deepJson = deep.Build()
+	// Schema and instance parse depth both map to LimitExceeded.
+	match Compile(deepJson) {
+		.Ok(_) => t.Fail("deep schema must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+	let anyC = AdvCompile(t, "true")
+	match ValidateJson(anyC, deepJson) {
+		.Ok(_) => t.Fail("deep instance must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// Duplicate keys rejected at any nesting level by strict std.json.
+	match ValidateJson(anyC, "{\"a\":1,\"a\":2}") {
+		.Ok(_) => t.Fail("top duplicate key accepted")
+		.Err(e) => t.Assert(e.kind == .InvalidJson)
+	}
+	match ValidateJson(anyC, "{\"outer\":{\"x\":1,\"x\":2}}") {
+		.Ok(_) => t.Fail("nested duplicate key accepted")
+		.Err(e) => t.Assert(e.kind == .InvalidJson)
+	}
+	match Compile("{\"type\":\"object\",\"properties\":{\"a\":true},\"properties\":{\"b\":true}}") {
+		.Ok(_) => t.Fail("duplicate schema key accepted")
+		.Err(e) => t.Assert(e.kind == .InvalidJson)
+	}
+	match ValidateJson(anyC, "{\"a\":1} trailing") {
+		.Ok(_) => t.Fail("trailing garbage accepted")
+		.Err(e) => t.Assert(e.kind == .InvalidJson)
+	}
+	match ValidateJson(anyC, "") {
+		.Ok(_) => t.Fail("empty instance accepted")
+		.Err(e) => t.Assert(e.kind == .InvalidJson)
+	}
+
+	// Dangerous-looking object keys are treated as ordinary data.
+	let objC = AdvCompile(t, "{\"type\":\"object\",\"properties\":{\"__proto__\":{\"type\":\"integer\"},\"constructor\":{\"type\":\"string\"}},\"additionalProperties\":false}")
+	let ok = t.AssertOk(ValidateJson(objC, "{\"__proto__\":1,\"constructor\":\"x\"}"))
+	t.Assert(ok.valid)
+	let bad = t.AssertOk(ValidateJson(objC, "{\"__proto__\":\"x\"}"))
+	t.Assert(!bad.valid)
+	t.Assert(bad.errors[0].instancePath == "/__proto__")
+}
+
+@Test
+fun TestAdversarialRegexAndFormatEdges(t: ^testing.Test) {
+	// Invalid regex is rejected with InvalidRegex (no panic).
+	AdvExpectCompileKind(t, "{\"pattern\":\"(abc\"}", .InvalidRegex, "unclosed group")
+	AdvExpectCompileKind(t, "{\"pattern\":\"[z-a]\"}", .InvalidRegex, "bad range")
+	AdvExpectCompileKind(t, "{\"patternProperties\":{\"[\":{\"type\":\"string\"}}}", .InvalidRegex, "bad patternProperties")
+
+	// Linear-time regex package handles pathological backtracking input without hanging.
+	let reDoS = AdvCompile(t, "{\"pattern\":\"^(a+)+$\"}")
+	let evil = StringBuilder.New()
+	evil.Append("\"")
+	var i = 0
+	for i < 64 {
+		evil.Append("a")
+		i += 1
+	}
+	evil.Append("!\"")
+	let r = t.AssertOk(ValidateJson(reDoS, evil.Build()))
+	t.Assert(!r.valid)
+
+	// Format edge cases under assertion mode.
+	let opts = ValidateOptions{ failFast: false; assertFormat: true }
+	let cases: List[struct(String, String, Bool)] = [.("uuid", "\"2eb8aa08-aa98-11ea-b4aa-73b441d16380\"", true), .("uuid", "\"2eb8aa08aa9811eab4aa73b441d16380\"", false), .("date", "\"2000-02-29\"", true), .("date", "\"1900-02-29\"", false), .("date", "\"2024-13-01\"", false), .("date-time", "\"2024-01-01T00:00:00Z\"", true), .("date-time", "\"2024-01-01T00:00:00.123+05:30\"", true), .("date-time", "\"2024-01-01 00:00:00Z\"", false), .("date-time", "\"2024-01-01T00:00:00\"", false), .("ipv4", "\"0.0.0.0\"", true), .("ipv4", "\"255.255.255.255\"", true), .("ipv4", "\"1.2.3\"", false), .("ipv4", "\"1.2.3.4.5\"", false), .("ipv6", "\"::1\"", true), .("ipv6", "\"::\"", true), .("ipv6", "\"1:2:3:4:5:6:7:8\"", true), .("ipv6", "\"1:2:3:4:5:6:7:8:9\"", false), .("ipv6", "\"1:2:3:4:5:6:7:8::\"", false), .("email", "\"a+b@example.com\"", true), .("email", "\"a..b@example.com\"", false), .("email", "\"a@localhost\"", false), .("uri", "\"https://example.com/a%20b?q=1#frag\"", true), .("uri", "\"https://example.com/a b\"", false), .("uri", "\"https://example.com/%ZZ\"", false)]
+	var i = 0
+	for i < cases.Len() {
+		let kind = cases[i].0
+		let inst = cases[i].1
+		let want = cases[i].2
+		let fmtSchema = "{\"type\":\"string\",\"format\":\"" + kind + "\"}"
+		let compiled = AdvCompile(t, fmtSchema)
+		let res = t.AssertOk(ValidateJsonWith(compiled, inst, opts))
+		t.Assert(res.valid == want, kind + " " + inst + " expected valid=" + want.ToString())
+		i += 1
+	}
+}

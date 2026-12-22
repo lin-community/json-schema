@@ -1,0 +1,336 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.json
+import std.testing
+
+fun DiffNext(state: ^I64) -> I64 {
+	*state = (*state * 1103515245 + 12345) % 2147483648
+	*state
+}
+
+fun NaiveHasDuplicate(items: List[json.JsonValue]) -> Bool {
+	var i = 0
+	for i < items.Len() {
+		var j = i + 1
+		for j < items.Len() {
+			if JsonDeepEqual(items[i], items[j]) { return true }
+			j += 1
+		}
+		i += 1
+	}
+	false
+}
+
+fun DiffPoolValue(k: I64) -> json.JsonValue {
+	let tags = k % 16
+	if tags == 0 { return json.JsonValue.Null }
+	if tags == 1 { return json.JsonValue.Bool(true) }
+	if tags == 2 { return json.JsonValue.Bool(false) }
+	if tags == 3 { return json.JsonValue.Int(1) }
+	if tags == 4 { return json.JsonValue.Int(2) }
+	if tags == 5 { return json.JsonValue.Int(-1) }
+	if tags == 6 { return json.JsonValue.Float(1.0) }
+	if tags == 7 { return json.JsonValue.Float(1.5) }
+	if tags == 8 { return json.JsonValue.Str("a") }
+	if tags == 9 { return json.JsonValue.Str("你好") }
+	if tags == 10 { return json.JsonValue.Arr([json.JsonValue.Int(1)]) }
+	if tags == 11 { return json.JsonValue.Arr([]) }
+	if tags == 12 {
+		let m1: Map[String, json.JsonValue] = ["a": json.JsonValue.Int(1)]
+		return json.JsonValue.Obj(m1)
+	}
+	if tags == 13 {
+		let m2: Map[String, json.JsonValue] = ["a": json.JsonValue.Float(1.0), "b": json.JsonValue.Int(2)]
+		return json.JsonValue.Obj(m2)
+	}
+	if tags == 14 { return json.JsonValue.Int(k - 20) }
+	json.JsonValue.Str("v" + (k % 7).ToString())
+}
+
+@Test
+fun TestDiffUniqueItemsFastVsNaive(t: ^testing.Test) {
+	let state = box (424242 as I64)
+	var caseIdx = 0
+	for caseIdx < 300 {
+		let count = (DiffNext(state) % 10) as I64
+		var items: List[json.JsonValue] = []
+		var i = 0
+		for i < count {
+			items.Push(DiffPoolValue(DiffNext(state)))
+			i += 1
+		}
+		let fast = HasDuplicateItems(items)
+		let naive = NaiveHasDuplicate(items)
+		t.Assert(fast == naive, "uniqueItems fast/naive mismatch at case " + caseIdx.ToString())
+		caseIdx += 1
+	}
+}
+
+fun NaiveTypeMatch(t: String, v: json.JsonValue) -> Bool {
+	if t == "integer" {
+		match v {
+			.Int(_) => true
+			.Float(f) => math.IsFinite(f) && math.Trunc(f) == f
+			_ => false
+		}
+	} else if t == "number" {
+		match v {
+			.Int(_) => true
+			.Float(_) => true
+			_ => false
+		}
+	} else if t == "string" {
+		match v {
+			.Str(_) => true
+			_ => false
+		}
+	} else if t == "object" {
+		match v {
+			.Obj(_) => true
+			_ => false
+		}
+	} else if t == "array" {
+		match v {
+			.Arr(_) => true
+			_ => false
+		}
+	} else {
+		match v {
+			.Bool(_) => true
+			_ => false
+		}
+	}
+}
+
+fun NaiveNum(v: json.JsonValue) -> ?F64 {
+	match v {
+		.Int(i) => .Some(i as F64)
+		.Float(f) => .Some(f)
+		_ => .None
+	}
+}
+
+fun NaiveCountCodePoints(s: String) -> I64 {
+	var count: I64 = 0
+	for _c in s.Chars() {
+		count += 1
+	}
+	count
+}
+
+fun NaiveValidate(schema: json.JsonValue, v: json.JsonValue) -> Bool {
+	match schema {
+		.Bool(b) => b
+		.Obj(m) => {
+			if let .Some(tv) = m.Get("type") {
+				if let .Str(t) = tv {
+					if !NaiveTypeMatch(t, v) { return false }
+				}
+			}
+			if let .Some(nv) = NaiveNum(v) {
+				if let .Some(.Int(mn)) = m.Get("minimum") {
+					if nv < mn as F64 { return false }
+				}
+				if let .Some(.Int(mx)) = m.Get("maximum") {
+					if nv > mx as F64 { return false }
+				}
+			}
+			match v {
+				.Str(s) => {
+					let cp = NaiveCountCodePoints(s)
+					if let .Some(.Int(mn)) = m.Get("minLength") {
+						if cp < mn { return false }
+					}
+					if let .Some(.Int(mx)) = m.Get("maxLength") {
+						if cp > mx { return false }
+					}
+				}
+				.Obj(im) => {
+					if let .Some(.Arr(reqs)) = m.Get("required") {
+						var ri = 0
+						for ri < reqs.Len() {
+							if let .Str(rk) = reqs[ri] {
+								if !im.Has(rk) { return false }
+							}
+							ri += 1
+						}
+					}
+					var propSchema: Map[String, json.JsonValue] = [:]
+					if let .Some(.Obj(pm)) = m.Get("properties") {
+						propSchema = pm
+					}
+					if let .Some(.Bool(false)) = m.Get("additionalProperties") {
+						let ks = im.Keys()
+						var ki = 0
+						for ki < ks.Len() {
+							if !propSchema.Has(ks[ki]) { return false }
+							ki += 1
+						}
+					}
+					let pks = propSchema.Keys()
+					var pi = 0
+					for pi < pks.Len() {
+						let pk = pks[pi]
+						if let .Some(iv) = im.Get(pk) {
+							if let .Some(ps) = propSchema.Get(pk) {
+								if !NaiveValidate(ps, iv) { return false }
+							}
+						}
+						pi += 1
+					}
+				}
+				.Arr(items) => {
+					if let .Some(.Int(mn)) = m.Get("minItems") {
+						if items.Len() < mn { return false }
+					}
+					if let .Some(.Int(mx)) = m.Get("maxItems") {
+						if items.Len() > mx { return false }
+					}
+					if let .Some(.Bool(true)) = m.Get("uniqueItems") {
+						if NaiveHasDuplicate(items) { return false }
+					}
+					if let .Some(itemSchema) = m.Get("items") {
+						var ai = 0
+						for ai < items.Len() {
+							if !NaiveValidate(itemSchema, items[ai]) { return false }
+							ai += 1
+						}
+					}
+				}
+				_ => {}
+			}
+			true
+		}
+		_ => true
+	}
+}
+
+fun DiffRandomIntValue(state: ^I64) -> json.JsonValue {
+	let r = DiffNext(state) % 12
+	if r == 0 { return json.JsonValue.Float(3.0) }
+	if r == 1 { return json.JsonValue.Float(2.5) }
+	if r == 2 { return json.JsonValue.Str("3") }
+	if r == 3 { return json.JsonValue.Bool(true) }
+	if r == 4 { return json.JsonValue.Null }
+	json.JsonValue.Int(r - 5)
+}
+
+fun DiffRandomStringValue(state: ^I64) -> json.JsonValue {
+	let r = DiffNext(state) % 8
+	if r == 0 { return json.JsonValue.Str("") }
+	if r == 1 { return json.JsonValue.Str("a") }
+	if r == 2 { return json.JsonValue.Str("ab") }
+	if r == 3 { return json.JsonValue.Str("abc") }
+	if r == 4 { return json.JsonValue.Str("abcd") }
+	if r == 5 { return json.JsonValue.Str("你好") }
+	if r == 6 { return json.JsonValue.Str("😀a") }
+	json.JsonValue.Int(1)
+}
+
+fun DiffBuildCase(state: ^I64, kind: I64) -> struct(json.JsonValue, json.JsonValue) {
+	if kind == 0 {
+		let mn = DiffNext(state) % 6 - 2
+		let mx = mn + 1 + DiffNext(state) % 6
+		let isInt = DiffNext(state) % 2 == 0
+		var sm: Map[String, json.JsonValue] = [:]
+		sm.Set("type", json.JsonValue.Str(if isInt { "integer" } else { "number" }))
+		sm.Set("minimum", json.JsonValue.Int(mn))
+		if DiffNext(state) % 2 == 0 {
+			sm.Set("maximum", json.JsonValue.Int(mx))
+		}
+		return .(json.JsonValue.Obj(sm), DiffRandomIntValue(state))
+	}
+	if kind == 1 {
+		let mn = DiffNext(state) % 4
+		let mx = mn + DiffNext(state) % 5
+		var sm: Map[String, json.JsonValue] = [:]
+		sm.Set("type", json.JsonValue.Str("string"))
+		sm.Set("minLength", json.JsonValue.Int(mn))
+		sm.Set("maxLength", json.JsonValue.Int(mx))
+		return .(json.JsonValue.Obj(sm), DiffRandomStringValue(state))
+	}
+	if kind == 2 {
+		var pa: Map[String, json.JsonValue] = [:]
+		pa.Set("type", json.JsonValue.Str("integer"))
+		pa.Set("minimum", json.JsonValue.Int(DiffNext(state) % 4))
+		var pb: Map[String, json.JsonValue] = [:]
+		pb.Set("type", json.JsonValue.Str("string"))
+		pb.Set("maxLength", json.JsonValue.Int(1 + DiffNext(state) % 3))
+		var props: Map[String, json.JsonValue] = [:]
+		props.Set("a", json.JsonValue.Obj(pa))
+		props.Set("b", json.JsonValue.Obj(pb))
+		var sm: Map[String, json.JsonValue] = [:]
+		sm.Set("type", json.JsonValue.Str("object"))
+		sm.Set("properties", json.JsonValue.Obj(props))
+		if DiffNext(state) % 2 == 0 {
+			let req: List[json.JsonValue] = [json.JsonValue.Str("a")]
+			sm.Set("required", json.JsonValue.Arr(req))
+		}
+		if DiffNext(state) % 2 == 0 {
+			sm.Set("additionalProperties", json.JsonValue.Bool(false))
+		}
+		var im: Map[String, json.JsonValue] = [:]
+		if DiffNext(state) % 3 != 0 {
+			im.Set("a", DiffRandomIntValue(state))
+		}
+		if DiffNext(state) % 3 != 0 {
+			im.Set("b", DiffRandomStringValue(state))
+		}
+		if DiffNext(state) % 4 == 0 {
+			im.Set("c", json.JsonValue.Int(9))
+		}
+		return .(json.JsonValue.Obj(sm), json.JsonValue.Obj(im))
+	}
+	var imin: Map[String, json.JsonValue] = [:]
+	imin.Set("type", json.JsonValue.Str("integer"))
+	imin.Set("minimum", json.JsonValue.Int(DiffNext(state) % 3 - 1))
+	var sm: Map[String, json.JsonValue] = [:]
+	sm.Set("type", json.JsonValue.Str("array"))
+	sm.Set("items", json.JsonValue.Obj(imin))
+	let minItems = DiffNext(state) % 3
+	sm.Set("minItems", json.JsonValue.Int(minItems))
+	if DiffNext(state) % 2 == 0 {
+		sm.Set("maxItems", json.JsonValue.Int(minItems + 1 + DiffNext(state) % 4))
+	}
+	if DiffNext(state) % 2 == 0 {
+		sm.Set("uniqueItems", json.JsonValue.Bool(true))
+	}
+	var arr: List[json.JsonValue] = []
+	let len = DiffNext(state) % 6
+	var i = 0
+	for i < len {
+		if DiffNext(state) % 5 == 0 {
+			arr.Push(DiffPoolValue(DiffNext(state)))
+		} else {
+			arr.Push(DiffRandomIntValue(state))
+		}
+		i += 1
+	}
+	.(json.JsonValue.Obj(sm), json.JsonValue.Arr(arr))
+}
+
+@Test
+fun TestDiffArenaVsNaiveValidator(t: ^testing.Test) {
+	let state = box (987654321 as I64)
+	var caseIdx = 0
+	for caseIdx < 300 {
+		let kind = DiffNext(state) % 4
+		let pair = DiffBuildCase(state, kind)
+		let schema = pair.0
+		let value = pair.1
+		let compiled = CompileValue(schema)
+		match compiled {
+			.Ok(c) => {
+				let fast = match Validate(c, value) {
+					.Ok(r) => r.valid
+					.Err(_) => false
+				}
+				let naive = NaiveValidate(schema, value)
+				t.Assert(fast == naive, "arena/naive mismatch at case " + caseIdx.ToString() + " kind=" + kind.ToString() + " fast=" + fast.ToString() + " naive=" + naive.ToString())
+			}
+			.Err(e) => t.Fail("generated schema failed to compile: " + e.ToString())
+		}
+		caseIdx += 1
+	}
+}

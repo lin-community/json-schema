@@ -1,0 +1,75 @@
+//! Structured compile/runtime errors and validation diagnostics for JSON Schema.
+
+/// Classification of schema compile or validation execution errors.
+pub enum SchemaErrorKind {
+	InvalidJson
+	InvalidSchema
+	UnresolvedRef
+	CycleDetected
+	InvalidRegex
+	LimitExceeded
+}
+
+def SchemaErrorKind: ToString {
+	/// Returns the canonical machine-friendly error kind name.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidJson => "InvalidJson"
+			.InvalidSchema => "InvalidSchema"
+			.UnresolvedRef => "UnresolvedRef"
+			.CycleDetected => "CycleDetected"
+			.InvalidRegex => "InvalidRegex"
+			.LimitExceeded => "LimitExceeded"
+		}
+	}
+}
+
+/// Error returned while parsing, compiling, or executing a JSON Schema.
+pub struct SchemaError {
+	pub kind: SchemaErrorKind
+	pub message: String
+	pub path: String = ""
+}
+
+def SchemaError {
+	/// Returns a short human-readable diagnostic including the schema path when present.
+	pub fun ToString(self) -> String {
+		let base = self.kind.ToString() + ": " + self.message
+		if self.path.Len() > 0 { return base + " (at " + self.path + ")" }
+		base
+	}
+}
+
+/// A single validation failure carrying RFC 6901 instance/schema paths and the failed keyword.
+pub struct ValidationError {
+	pub instancePath: String = ""
+	pub schemaPath: String = ""
+	pub keyword: String = ""
+	pub message: String = ""
+}
+
+def ValidationError: ToString {
+	/// Formats the validation error as a compact pointer-oriented diagnostic.
+	pub fun ToString(self) -> String {
+		let inst = if self.instancePath.Len() == 0 { "/" } else { self.instancePath }
+		inst + ": " + self.keyword + " (" + self.message + ") at schema " + self.schemaPath
+	}
+}
+
+/// Result of validating one instance against a compiled schema.
+pub struct ValidationResult {
+	pub valid: Bool = false
+	pub errors: List[ValidationError] = []
+}
+
+def ValidationResult {
+	/// Returns `true` when the instance is valid and no validation errors were recorded.
+	pub fun IsValid(self) -> Bool {
+		self.valid && self.errors.IsEmpty()
+	}
+
+	/// Returns the number of recorded validation errors.
+	pub fun ErrorCount(self) -> I64 {
+		self.errors.Len()
+	}
+}

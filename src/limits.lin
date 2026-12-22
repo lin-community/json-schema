@@ -1,0 +1,63 @@
+//! Compile-time and validation-time resource budgets plus runtime options.
+
+const DEFAULT_MAX_SCHEMA_BYTES: I64 = 4194304
+const DEFAULT_MAX_NODES: I64 = 4096
+const DEFAULT_MAX_EVAL_DEPTH: I64 = 128
+const DEFAULT_MAX_REF_HOPS: I64 = 64
+const DEFAULT_MAX_ERRORS: I64 = 64
+const DEFAULT_MAX_UNIQUE_ITEMS_CHECK: I64 = 10000
+const DEFAULT_MAX_REGEX_BYTES: I64 = 1024
+
+/// Hard resource budgets checked before allocation, recursion, or quadratic work.
+pub struct SchemaLimits {
+	/// Maximum UTF-8 byte length accepted for a schema JSON document (default 4 MiB).
+	pub maxSchemaBytes: I64 = DEFAULT_MAX_SCHEMA_BYTES
+	/// Maximum number of compiled Flat Arena schema nodes (default 4096).
+	pub maxNodes: I64 = DEFAULT_MAX_NODES
+	/// Maximum JSON parse and evaluation depth for schemas and instances (default 128).
+	pub maxEvalDepth: I64 = DEFAULT_MAX_EVAL_DEPTH
+	/// Maximum number of `$ref` hops along one reference chain (default 64).
+	pub maxRefHops: I64 = DEFAULT_MAX_REF_HOPS
+	/// Maximum number of validation errors collected before truncating (default 64).
+	pub maxErrors: I64 = DEFAULT_MAX_ERRORS
+	/// Maximum array length eligible for `uniqueItems` checking (default 10000).
+	pub maxUniqueItemsCheck: I64 = DEFAULT_MAX_UNIQUE_ITEMS_CHECK
+	/// Maximum UTF-8 byte length of one regex `pattern`/`patternProperties` key (default 1024).
+	pub maxRegexBytes: I64 = DEFAULT_MAX_REGEX_BYTES
+}
+
+const DEFAULT_SCHEMA_LIMITS: SchemaLimits = SchemaLimits{}
+
+def SchemaLimits {
+	/// Returns the default production budgets (4 MiB schema, 4096 nodes, depth 128, 64 errors).
+	pub fun Default() -> SchemaLimits {
+		SchemaLimits{}
+	}
+}
+
+/// Options controlling validation execution.
+pub struct ValidateOptions {
+	/// Stop immediately after the first validation error (lowest latency).
+	pub failFast: Bool = false
+	/// Enforce `format` keywords as assertions (`email`, `uuid`, `date`, `date-time`, `uri`, `ipv4`, `ipv6`).
+	pub assertFormat: Bool = false
+	/// Resource budgets applied during JSON parsing and validation.
+	pub limits: SchemaLimits = DEFAULT_SCHEMA_LIMITS
+}
+
+def ValidateOptions {
+	/// Default options: collect all errors (up to `limits.maxErrors`), format assertions disabled.
+	pub fun Default() -> ValidateOptions {
+		ValidateOptions{}
+	}
+
+	/// Options that stop on the first validation error.
+	pub fun FailFast() -> ValidateOptions {
+		ValidateOptions{ failFast: true }
+	}
+
+	/// Options that collect errors and assert known `format` values.
+	pub fun WithFormatAssertions() -> ValidateOptions {
+		ValidateOptions{ assertFormat: true }
+	}
+}

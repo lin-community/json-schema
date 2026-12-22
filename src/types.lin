@@ -1,0 +1,262 @@
+//! Public compiled schema arena types, registry, and compiler helper predicates.
+
+import std.json
+import regex
+
+pub struct PropEntry {
+	pub key: String
+	pub node: I32
+}
+
+/// A `patternProperties` entry: regex index in `CompiledSchema.regexes` plus compiled node index.
+pub struct PatternProp {
+	pub pattern: String
+	pub regexIdx: I32
+	pub node: I32
+}
+
+/// A `dependentRequired` entry for one trigger property.
+pub struct DepReq {
+	pub key: String
+	pub required: List[String] = []
+}
+
+/// A `dependentSchemas` entry for one trigger property.
+pub struct DepSchema {
+	pub key: String
+	pub node: I32
+}
+
+/// One compiled schema node inside the flat arena. Children are referenced by `I32` node indices.
+pub struct SchemaNode {
+	pub loc: String = "#"
+	pub alwaysFail: Bool = false
+	pub refNode: I32 = -1
+	pub typeRestricted: Bool = false
+	pub typeMask: U32 = 0u32
+	pub hasConst: Bool = false
+	pub constValue: json.JsonValue = json.JsonValue.Null
+	pub hasEnum: Bool = false
+	pub enumValues: List[json.JsonValue] = []
+	pub hasMinimum: Bool = false
+	pub minimumIsInt: Bool = false
+	pub minimumInt: I64 = 0
+	pub minimumF: F64 = 0.0
+	pub hasMaximum: Bool = false
+	pub maximumIsInt: Bool = false
+	pub maximumInt: I64 = 0
+	pub maximumF: F64 = 0.0
+	pub hasExclusiveMinimum: Bool = false
+	pub exclusiveMinimumIsInt: Bool = false
+	pub exclusiveMinimumInt: I64 = 0
+	pub exclusiveMinimumF: F64 = 0.0
+	pub hasExclusiveMaximum: Bool = false
+	pub exclusiveMaximumIsInt: Bool = false
+	pub exclusiveMaximumInt: I64 = 0
+	pub exclusiveMaximumF: F64 = 0.0
+	pub hasMultipleOf: Bool = false
+	pub multipleOfIsInt: Bool = false
+	pub multipleOfInt: I64 = 1
+	pub multipleOfF: F64 = 1.0
+	pub minLength: I64 = -1
+	pub maxLength: I64 = -1
+	pub patternIdx: I32 = -1
+	pub formatKind: FormatKind = FormatKind.Unknown
+	pub prefixItems: List[I32] = []
+	pub itemsNode: I32 = -1
+	pub minItems: I64 = -1
+	pub maxItems: I64 = -1
+	pub uniqueItems: Bool = false
+	pub containsNode: I32 = -1
+	pub minContains: I64 = 1
+	pub maxContains: I64 = -1
+	pub properties: List[PropEntry] = []
+	pub patternProps: List[PatternProp] = []
+	pub additionalPropsNode: I32 = -1
+	pub required: List[String] = []
+	pub minProperties: I64 = -1
+	pub maxProperties: I64 = -1
+	pub propertyNamesNode: I32 = -1
+	pub depRequired: List[DepReq] = []
+	pub depSchemas: List[DepSchema] = []
+	pub allOf: List[I32] = []
+	pub anyOf: List[I32] = []
+	pub oneOf: List[I32] = []
+	pub notNode: I32 = -1
+	pub ifNode: I32 = -1
+	pub thenNode: I32 = -1
+	pub elseNode: I32 = -1
+}
+
+/// Immutable compiled schema: flat node arena plus precompiled regex patterns.
+/// After compilation it contains no mutable state and can be shared across coroutines without locks.
+pub struct CompiledSchema {
+	pub nodes: List[SchemaNode] = []
+	pub regexes: List[regex.Regex] = []
+	pub root: I32 = 0
+	pub limits: SchemaLimits = SchemaLimits{}
+}
+
+/// Explicit local registry for non-local `$ref` targets. No network or HTTP fetching is ever performed.
+pub struct SchemaRegistry {
+	pub schemas: Map[String, json.JsonValue] = [:]
+}
+
+def SchemaRegistry {
+	/// Creates an empty schema registry.
+	pub fun New() -> SchemaRegistry {
+		SchemaRegistry{}
+	}
+
+	/// Registers a parsed JSON schema value under an absolute URI key.
+	pub fun Add(var self, uri: String, schema: json.JsonValue) {
+		self.schemas.Set(uri, schema)
+	}
+
+	/// Parses a strict JSON schema document and registers it under `uri`.
+	pub fun AddJson(var self, uri: String, schemaJson: String) -> Unit ! SchemaError {
+		let value = try ParseJsonStrict(schemaJson, SchemaLimits.Default())
+		self.schemas.Set(uri, value)
+		.Ok(.())
+	}
+
+	/// Looks up a registered schema by exact URI key.
+	pub fun Get(self, uri: String) -> ?json.JsonValue {
+		self.schemas.Get(uri)
+	}
+
+	/// Returns the number of registered schemas.
+	pub fun Len(self) -> I64 {
+		self.schemas.Len()
+	}
+}
+
+struct NumBound {
+	present: Bool = false
+	isInt: Bool = false
+	iv: I64 = 0
+	fv: F64 = 0.0
+}
+
+struct IntBound {
+	present: Bool = false
+	val: I64 = 0
+}
+
+fun MapJsonError(e: json.JsonError) -> SchemaError {
+	let kind = match e.kind {
+		.MaxDepthExceeded => SchemaErrorKind.LimitExceeded
+		_ => SchemaErrorKind.InvalidJson
+	}
+	SchemaError{ kind: kind; message: e.ToString() }
+}
+
+fun FindByte(s: String, target: U8) -> I64 {
+	var i = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == target { return i }
+		i += 1
+	}
+	-1
+}
+
+fun ChainHas(chain: List[String], key: String) -> Bool {
+	var i = 0
+	for i < chain.Len() {
+		if chain[i] == key { return true }
+		i += 1
+	}
+	false
+}
+
+fun AppendSeg(pointer: String, token: String) -> String {
+	pointer + "/" + EncodeToken(token)
+}
+
+fun TypeBitFromName(name: String) -> U32 {
+	if name == "null" { return 1u32 }
+	if name == "boolean" { return 2u32 }
+	if name == "object" { return 4u32 }
+	if name == "array" { return 8u32 }
+	if name == "number" { return 16u32 }
+	if name == "integer" { return 32u32 }
+	if name == "string" { return 64u32 }
+	0u32
+}
+
+fun ReadNumberKeyword(m: Map[String, json.JsonValue], key: String, loc: String) -> NumBound ! SchemaError {
+	match m.Get(key) {
+		.None => .Ok(NumBound{})
+		.Some(v) => {
+			match v {
+				.Int(i) => .Ok(NumBound{
+					present: true
+					isInt: true
+					iv: i
+					fv: i as F64
+				})
+				.Float(f) => .Ok(NumBound{
+					present: true
+					isInt: false
+					iv: 0
+					fv: f
+				})
+				_ => .Err(SchemaError{
+					kind: .InvalidSchema
+					message: "keyword '" + key + "' must be a number"
+					path: loc
+				})
+			}
+		}
+	}
+}
+
+fun ReadNonNegIntKeyword(m: Map[String, json.JsonValue], key: String, loc: String) -> IntBound ! SchemaError {
+	match m.Get(key) {
+		.None => .Ok(IntBound{})
+		.Some(v) => {
+			match v {
+				.Int(i) => {
+					if i < 0 {
+						.Err(SchemaError{
+							kind: .InvalidSchema
+							message: "keyword '" + key + "' must be non-negative"
+							path: loc
+						})
+					} else {
+						.Ok(IntBound{ present: true; val: i })
+					}
+				}
+				.Float(f) => {
+					if f < 0.0 || !math.IsFinite(f) || f != math.Trunc(f) {
+						.Err(SchemaError{
+							kind: .InvalidSchema
+							message: "keyword '" + key + "' must be a non-negative integer"
+							path: loc
+						})
+					} else if f >= 9223372036854775808.0 {
+						.Err(SchemaError{
+							kind: .LimitExceeded
+							message: "keyword '" + key + "' exceeds I64 range"
+							path: loc
+						})
+					} else {
+						.Ok(IntBound{ present: true; val: f as I64 })
+					}
+				}
+				_ => .Err(SchemaError{
+					kind: .InvalidSchema
+					message: "keyword '" + key + "' must be a non-negative integer"
+					path: loc
+				})
+			}
+		}
+	}
+}
+
+struct RefTarget {
+	key: String
+	base: String
+	pointer: String
+	value: json.JsonValue
+}

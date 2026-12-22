@@ -1,0 +1,225 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.strings
+import std.testing
+import std.time
+
+const USER_SCHEMA: String = "{\"type\":\"array\",\"maxItems\":20000,\"items\":{\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\",\"address\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":40},\"email\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}$\"},\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},\"age\":{\"type\":\"integer\",\"minimum\":18,\"maximum\":120},\"address\":{\"type\":\"object\",\"required\":[\"city\",\"zip\"],\"properties\":{\"city\":{\"type\":\"string\",\"minLength\":2},\"zip\":{\"type\":\"string\",\"minLength\":5,\"maxLength\":5}},\"additionalProperties\":false}},\"additionalProperties\":false}}"
+
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-062
+const RACE_SCHEMA: String = "{\"type\":\"array\",\"maxItems\":20000,\"items\":{\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\",\"address\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":40},\"email\":{\"type\":\"string\",\"minLength\":15,\"maxLength\":120},\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},\"age\":{\"type\":\"integer\",\"minimum\":18,\"maximum\":120},\"address\":{\"type\":\"object\",\"required\":[\"city\",\"zip\"],\"properties\":{\"city\":{\"type\":\"string\",\"minLength\":2},\"zip\":{\"type\":\"string\",\"minLength\":5,\"maxLength\":5}},\"additionalProperties\":false}},\"additionalProperties\":false}}"
+
+const SIMPLE_ARRAY_SCHEMA: String = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":40},\"email\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}$\"},\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},\"age\":{\"type\":\"integer\",\"minimum\":18,\"maximum\":120}},\"additionalProperties\":false}}"
+
+fun AppendValidUserJson(sb: StringBuilder, i: I64) {
+	sb.Append("{\"id\":")
+	sb.AppendI64(i + 1)
+	sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+	sb.AppendI64(i)
+	sb.Append("@example.com\",\"role\":\"user\",\"age\":")
+	let age = 18 + i % 50
+	sb.AppendI64(age)
+	sb.Append(",\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+}
+
+fun BuildUsersArrayJson(count: I64, invalidEvery: I64, invalidCount: I64) -> String {
+	let sb = StringBuilder.WithCapacity(count * 160)
+	sb.Append("[")
+	var i = 0
+	for i < count {
+		if i > 0 {
+			sb.Append(",")
+		}
+		var invalidKind: I64 = -1
+		if invalidCount > 0 && i % invalidEvery == 0 {
+			let k = i / invalidEvery
+			if k < invalidCount {
+				invalidKind = k % 5
+			}
+		}
+		if invalidKind < 0 {
+			AppendValidUserJson(sb, i)
+		} else if invalidKind == 0 {
+			// bad email at /i/email
+			sb.Append("{\"id\":")
+			sb.AppendI64(i + 1)
+			sb.Append(",\"name\":\"Lin User\",\"email\":\"bad-email\",\"role\":\"user\",\"age\":30,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+		} else if invalidKind == 1 {
+			// bad enum role at /i/role
+			sb.Append("{\"id\":")
+			sb.AppendI64(i + 1)
+			sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+			sb.AppendI64(i)
+			sb.Append("@example.com\",\"role\":\"superuser\",\"age\":30,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+		} else if invalidKind == 2 {
+			// age under minimum at /i/age
+			sb.Append("{\"id\":")
+			sb.AppendI64(i + 1)
+			sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+			sb.AppendI64(i)
+			sb.Append("@example.com\",\"role\":\"guest\",\"age\":17,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+		} else if invalidKind == 3 {
+			// too-short city at /i/address/city
+			sb.Append("{\"id\":")
+			sb.AppendI64(i + 1)
+			sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+			sb.AppendI64(i)
+			sb.Append("@example.com\",\"role\":\"admin\",\"age\":44,\"address\":{\"city\":\"A\",\"zip\":\"12345\"}}")
+		} else {
+			// too-short name at /i/name
+			sb.Append("{\"id\":")
+			sb.AppendI64(i + 1)
+			sb.Append(",\"name\":\"A\",\"email\":\"user")
+			sb.AppendI64(i)
+			sb.Append("@example.com\",\"role\":\"admin\",\"age\":44,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+		}
+		i += 1
+	}
+	sb.Append("]")
+	sb.Build()
+}
+
+fun BuildSimpleRecordsJson(count: I64) -> String {
+	let sb = StringBuilder.WithCapacity(count * 130)
+	sb.Append("[")
+	var i = 0
+	for i < count {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append("{\"id\":")
+		sb.AppendI64(i + 1)
+		sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+		sb.AppendI64(i)
+		sb.Append("@example.com\",\"role\":\"user\",\"age\":")
+		sb.AppendI64(18 + i % 50)
+		sb.Append("}")
+		i += 1
+	}
+	sb.Append("]")
+	sb.Build()
+}
+
+@Test
+fun TestStressValidate10kUserRecords(t: ^testing.Test) {
+	let compiled = t.AssertOk(Compile(USER_SCHEMA))
+	let json = BuildUsersArrayJson(10000, 200, 50)
+	let opts = ValidateOptions{ failFast: false }
+	let result = t.AssertOk(ValidateJsonWith(compiled, json, opts))
+	t.Assert(!result.valid, "10k records with 50 invalid must be invalid")
+	t.Equal(result.errors.Len(), 50, "must capture exactly 50 invalid records")
+
+	var counts: Map[String, I64] = [:]
+	var expected: List[String] = []
+	let kinds: List[String] = ["email", "role", "age", "address/city", "name"]
+	var k = 0
+	for k < 50 {
+		let idx = k * 200
+		let kind = kinds[k % 5]
+		let path = "/" + idx.ToString() + "/" + kind
+		expected.Push(path)
+		counts.Set(path, 0)
+		k += 1
+	}
+	var ei = 0
+	for ei < result.errors.Len() {
+		let ep = result.errors[ei].instancePath
+		let prev = counts.GetOr(ep, 0)
+		counts.Set(ep, prev + 1)
+		ei += 1
+	}
+	k = 0
+	for k < expected.Len() {
+		t.Equal(counts.GetOr(expected[k], 0), 1, "missing or duplicate error for " + expected[k])
+		k += 1
+	}
+	// Ensure no unexpected extra paths were recorded.
+	var mapCount = counts.Len()
+	t.Equal(mapCount, 50, "unexpected extra error paths recorded")
+}
+
+@Test
+fun TestScalingLinearArrayValidation(t: ^testing.Test) {
+	let compiled = t.AssertOk(Compile(SIMPLE_ARRAY_SCHEMA))
+	let json1k = BuildSimpleRecordsJson(1000)
+	let json10k = BuildSimpleRecordsJson(10000)
+	let v1k = t.AssertOk(json.Parse(json1k))
+	let v10k = t.AssertOk(json.Parse(json10k))
+	let opts = ValidateOptions{ failFast: false }
+
+	// Warmup.
+	let wr = t.AssertOk(ValidateWith(compiled, v1k, opts))
+	t.Assert(wr.valid)
+
+	let t0 = time.NowNanos()
+	let r1 = t.AssertOk(ValidateWith(compiled, v1k, opts))
+	let d1 = time.ElapsedNanos(t0)
+	t.Assert(r1.valid)
+
+	let t1 = time.NowNanos()
+	let r2 = t.AssertOk(ValidateWith(compiled, v10k, opts))
+	let d2 = time.ElapsedNanos(t1)
+	t.Assert(r2.valid)
+
+	t.Assert(d1 > 0, "1k validation duration must be measurable")
+	t.Assert(d1 >= 50000, "1k validation unexpectedly tiny; scaling check would be noisy: " + d1.ToString())
+	let ratio = d2 / d1
+	t.Assert(ratio <= 20, "validation scaling must be linear (<=20x), got ratio=" + ratio.ToString() + " d1=" + d1.ToString() + " d2=" + d2.ToString())
+}
+
+@Test
+fun TestConcurrentSharedCompiledSchemaRace(t: ^testing.Test) {
+	let compiled = t.AssertOk(Compile(RACE_SCHEMA))
+	let validJson = BuildUsersArrayJson(8, 0, 0)
+	let invalidJson = BuildUsersArrayJson(8, 2, 3)
+	let validVal = t.AssertOk(json.Parse(validJson))
+	let invalidVal = t.AssertOk(json.Parse(invalidJson))
+	let opts = ValidateOptions{ failFast: false }
+
+	var tasks: List[Task[Bool]] = []
+	var c = 0
+	for c < 8 {
+		tasks.Push(spawn {
+			var ok = true
+			var i = 0
+			for i < 250 {
+				let rv = ValidateWith(compiled, validVal, opts)
+				match rv {
+					.Ok(r) => {
+						if !r.valid || r.errors.Len() != 0 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				let ri = ValidateWith(compiled, invalidVal, opts)
+				match ri {
+					.Ok(r) => {
+						if r.valid || r.errors.Len() != 3 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			ok
+		})
+		c += 1
+	}
+	var allOk = true
+	var ti = 0
+	for ti < tasks.Len() {
+		let res = tasks[ti].Join()
+		if !res {
+			allOk = false
+		}
+		ti += 1
+	}
+	t.Assert(allOk, "all 8 coroutines must validate shared CompiledSchema without races or errors")
+}

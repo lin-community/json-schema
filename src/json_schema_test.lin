@@ -1,0 +1,500 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.strings
+import std.testing
+
+fun MustCompile(t: ^testing.Test, schemaJson: String) -> CompiledSchema {
+	match Compile(schemaJson) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Compile failed unexpectedly: " + e.ToString() + " schema=" + schemaJson)
+			CompiledSchema{}
+		}
+	}
+}
+
+fun MustValidateJson(t: ^testing.Test, compiled: CompiledSchema, instanceJson: String) -> ValidationResult {
+	match ValidateJson(compiled, instanceJson) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ValidateJson failed unexpectedly: " + e.ToString() + " instance=" + instanceJson)
+			ValidationResult{}
+		}
+	}
+}
+
+fun ExpectValid(t: ^testing.Test, schemaJson: String, instanceJson: String) {
+	let c = MustCompile(t, schemaJson)
+	let r = MustValidateJson(t, c, instanceJson)
+	t.Assert(r.valid, "expected valid for schema=" + schemaJson + " instance=" + instanceJson + " errors=" + r.errors.Len().ToString())
+}
+
+fun ExpectInvalid(t: ^testing.Test, schemaJson: String, instanceJson: String) {
+	let c = MustCompile(t, schemaJson)
+	let r = MustValidateJson(t, c, instanceJson)
+	t.Assert(!r.valid, "expected invalid for schema=" + schemaJson + " instance=" + instanceJson)
+	t.Assert(r.errors.Len() > 0, "invalid result must carry at least one ValidationError")
+}
+
+fun ExpectInvalidKeyword(t: ^testing.Test, schemaJson: String, instanceJson: String, keyword: String) {
+	let c = MustCompile(t, schemaJson)
+	let r = MustValidateJson(t, c, instanceJson)
+	t.Assert(!r.valid, "expected invalid for schema=" + schemaJson + " instance=" + instanceJson)
+	var found = false
+	var i = 0
+	for i < r.errors.Len() {
+		if r.errors[i].keyword == keyword {
+			found = true
+		}
+		i += 1
+	}
+	t.Assert(found, "expected keyword '" + keyword + "' in errors for schema=" + schemaJson + " instance=" + instanceJson)
+}
+
+fun ExpectCompileErr(t: ^testing.Test, schemaJson: String, kind: SchemaErrorKind) {
+	match Compile(schemaJson) {
+		.Ok(_) => t.Fail("expected compile error " + kind.ToString() + " for schema=" + schemaJson)
+		.Err(e) => t.Assert(e.kind == kind, "expected " + kind.ToString() + " got " + e.ToString())
+	}
+}
+
+@Test
+fun TestBooleanAndTypeKeywords(t: ^testing.Test) {
+	ExpectValid(t, "true", "null")
+	ExpectValid(t, "true", "{\"a\":[1,2,3]}")
+	ExpectInvalid(t, "false", "null")
+	ExpectInvalid(t, "false", "42")
+
+	ExpectValid(t, "{\"type\":\"null\"}", "null")
+	ExpectInvalid(t, "{\"type\":\"null\"}", "false")
+	ExpectValid(t, "{\"type\":\"boolean\"}", "true")
+	ExpectInvalid(t, "{\"type\":\"boolean\"}", "0")
+	ExpectValid(t, "{\"type\":\"string\"}", "\"hi\"")
+	ExpectInvalid(t, "{\"type\":\"string\"}", "123")
+	ExpectValid(t, "{\"type\":\"object\"}", "{}")
+	ExpectInvalid(t, "{\"type\":\"object\"}", "[]")
+	ExpectValid(t, "{\"type\":\"array\"}", "[1]")
+	ExpectInvalid(t, "{\"type\":\"array\"}", "{}")
+	ExpectValid(t, "{\"type\":\"number\"}", "1")
+	ExpectValid(t, "{\"type\":\"number\"}", "1.5")
+
+	// Draft 2020-12 strict integer rule: 1.0 is an integer, 1.5 is not.
+	ExpectValid(t, "{\"type\":\"integer\"}", "1")
+	ExpectValid(t, "{\"type\":\"integer\"}", "1.0")
+	ExpectInvalid(t, "{\"type\":\"integer\"}", "1.5")
+	ExpectInvalid(t, "{\"type\":\"integer\"}", "1.0000000000000002")
+
+	ExpectValid(t, "{\"type\":[\"string\",\"null\"]}", "\"ok\"")
+	ExpectValid(t, "{\"type\":[\"string\",\"null\"]}", "null")
+	ExpectInvalid(t, "{\"type\":[\"string\",\"null\"]}", "3")
+	ExpectCompileErr(t, "{\"type\":\"int\"}", .InvalidSchema)
+	ExpectCompileErr(t, "{\"type\":[]}", .InvalidSchema)
+	ExpectCompileErr(t, "{\"type\":42}", .InvalidSchema)
+}
+
+@Test
+fun TestEnumConstAndDeepEquality(t: ^testing.Test) {
+	ExpectValid(t, "{\"enum\":[1,\"two\",null,[3],{\"a\":true}]}", "1")
+	ExpectValid(t, "{\"enum\":[1,\"two\",null,[3],{\"a\":true}]}", "1.0")
+	ExpectValid(t, "{\"enum\":[{\"a\":1,\"b\":[2]}]}", "{\"b\":[2],\"a\":1.0}")
+	ExpectInvalid(t, "{\"enum\":[\"a\",\"b\"]}", "\"c\"")
+	ExpectInvalid(t, "{\"enum\":[1,2]}", "\"1\"")
+	ExpectInvalid(t, "{\"enum\":[]}", "1")
+
+	ExpectValid(t, "{\"const\":{\"x\":[1,true]}}", "{\"x\":[1.0,true]}")
+	ExpectInvalid(t, "{\"const\":0}", "false")
+	ExpectInvalid(t, "{\"const\":1}", "\"1\"")
+}
+
+@Test
+fun TestNumericConstraints(t: ^testing.Test) {
+	ExpectValid(t, "{\"minimum\":5}", "5")
+	ExpectValid(t, "{\"minimum\":5}", "5.5")
+	ExpectInvalid(t, "{\"minimum\":5}", "4.999")
+	ExpectValid(t, "{\"maximum\":10}", "10")
+	ExpectInvalid(t, "{\"maximum\":10}", "10.01")
+	ExpectValid(t, "{\"exclusiveMinimum\":5}", "5.0001")
+	ExpectInvalid(t, "{\"exclusiveMinimum\":5}", "5")
+	ExpectValid(t, "{\"exclusiveMaximum\":10}", "9.999")
+	ExpectInvalid(t, "{\"exclusiveMaximum\":10}", "10")
+	ExpectValid(t, "{\"minimum\":-2.5,\"maximum\":-0.5}", "-1.25")
+	ExpectInvalid(t, "{\"minimum\":-2.5}", "-2.500001")
+
+	// Exact float multipleOf handling: 0.3 is a multiple of 0.1 in JSON decimal semantics.
+	ExpectValid(t, "{\"multipleOf\":0.1}", "0.3")
+	ExpectValid(t, "{\"multipleOf\":0.1}", "0.7")
+	ExpectInvalid(t, "{\"multipleOf\":0.1}", "0.35")
+	ExpectValid(t, "{\"multipleOf\":2}", "4")
+	ExpectInvalid(t, "{\"multipleOf\":2}", "5")
+	ExpectValid(t, "{\"multipleOf\":0.5}", "3.0")
+	ExpectInvalid(t, "{\"multipleOf\":0.5}", "3.25")
+	ExpectValid(t, "{\"multipleOf\":0.0001}", "0.0075")
+	ExpectInvalid(t, "{\"multipleOf\":0.0001}", "0.00751")
+	ExpectValid(t, "{\"multipleOf\":1}", "1.0")
+	ExpectInvalid(t, "{\"multipleOf\":12391239123}", "0.00000001")
+	ExpectInvalid(t, "{\"multipleOf\":1}", "1.0000000000000002")
+	ExpectCompileErr(t, "{\"multipleOf\":0}", .InvalidSchema)
+	ExpectCompileErr(t, "{\"multipleOf\":-2}", .InvalidSchema)
+	ExpectCompileErr(t, "{\"minimum\":\"5\"}", .InvalidSchema)
+}
+
+@Test
+fun TestStringConstraintsAndPatterns(t: ^testing.Test) {
+	// Unicode code point length, not UTF-8 byte length.
+	ExpectValid(t, "{\"minLength\":2,\"maxLength\":2}", "\"你好\"")
+	ExpectInvalid(t, "{\"minLength\":3}", "\"你好\"")
+	ExpectInvalid(t, "{\"maxLength\":1}", "\"你好\"")
+	ExpectValid(t, "{\"minLength\":1,\"maxLength\":1}", "\"😀\"")
+	ExpectValid(t, "{\"minLength\":0}", "\"\"")
+	ExpectInvalid(t, "{\"minLength\":1}", "\"\"")
+
+	ExpectValid(t, "{\"pattern\":\"^[a-z]+@[a-z]+\\\\.[a-z]+$\"}", "\"lin@example.com\"")
+	ExpectInvalid(t, "{\"pattern\":\"^[a-z]+$\"}", "\"abc1\"")
+	ExpectValid(t, "{\"pattern\":\"\\\\d{3}\"}", "\"abc123def\"")
+	ExpectInvalid(t, "{\"pattern\":\"^x\"}", "\"ax\"")
+	ExpectCompileErr(t, "{\"pattern\":\"[unclosed\"}", .InvalidRegex)
+	ExpectCompileErr(t, "{\"pattern\":42}", .InvalidSchema)
+	ExpectCompileErr(t, "{\"minLength\":-1}", .InvalidSchema)
+}
+
+@Test
+fun TestFormatAssertions(t: ^testing.Test) {
+	// format is annotation-only by default.
+	let compiled = MustCompile(t, "{\"type\":\"string\",\"format\":\"email\"}")
+	let relaxed = MustValidateJson(t, compiled, "\"not-an-email\"")
+	t.Assert(relaxed.valid, "format must be ignored when assertFormat=false")
+	let opts = ValidateOptions{ failFast: false; assertFormat: true }
+	let strict = t.AssertOk(ValidateJsonWith(compiled, "\"not-an-email\"", opts))
+	t.Assert(!strict.valid, "format must assert when assertFormat=true")
+	t.Assert(strict.errors[0].keyword == "format")
+	let strictOk = t.AssertOk(ValidateJsonWith(compiled, "\"joe.bloggs@example.com\"", opts))
+	t.Assert(strictOk.valid)
+
+	ExpectValid(t, "{\"format\":\"uuid\"}", "\"not-a-uuid\"")
+	let uuidC = MustCompile(t, "{\"format\":\"uuid\"}")
+	t.Assert(t.AssertOk(ValidateJsonWith(uuidC, "\"2eb8aa08-aa98-11ea-b4aa-73b441d16380\"", opts)).valid)
+	t.Assert(!t.AssertOk(ValidateJsonWith(uuidC, "\"2eb8aa08-aa98-11ea-b4aa-73b441d1638\"", opts)).valid)
+
+	let dateC = MustCompile(t, "{\"format\":\"date\"}")
+	t.Assert(t.AssertOk(ValidateJsonWith(dateC, "\"2024-02-29\"", opts)).valid)
+	t.Assert(!t.AssertOk(ValidateJsonWith(dateC, "\"2023-02-29\"", opts)).valid)
+	let dtC = MustCompile(t, "{\"format\":\"date-time\"}")
+	t.Assert(t.AssertOk(ValidateJsonWith(dtC, "\"2024-02-29T12:30:45.123Z\"", opts)).valid)
+	t.Assert(t.AssertOk(ValidateJsonWith(dtC, "\"2024-02-29T12:30:45+08:00\"", opts)).valid)
+	t.Assert(!t.AssertOk(ValidateJsonWith(dtC, "\"2024-02-29T25:00:00Z\"", opts)).valid)
+	let uriC = MustCompile(t, "{\"format\":\"uri\"}")
+	t.Assert(t.AssertOk(ValidateJsonWith(uriC, "\"https://example.com/a?b=c#d\"", opts)).valid)
+	t.Assert(!t.AssertOk(ValidateJsonWith(uriC, "\"//example.com/nope\"", opts)).valid)
+	let ipv4C = MustCompile(t, "{\"format\":\"ipv4\"}")
+	t.Assert(t.AssertOk(ValidateJsonWith(ipv4C, "\"192.168.0.1\"", opts)).valid)
+	t.Assert(!t.AssertOk(ValidateJsonWith(ipv4C, "\"192.168.0.256\"", opts)).valid)
+	t.Assert(!t.AssertOk(ValidateJsonWith(ipv4C, "\"01.2.3.4\"", opts)).valid)
+	let ipv6C = MustCompile(t, "{\"format\":\"ipv6\"}")
+	t.Assert(t.AssertOk(ValidateJsonWith(ipv6C, "\"2001:db8::1\"", opts)).valid)
+	t.Assert(t.AssertOk(ValidateJsonWith(ipv6C, "\"::ffff:192.0.2.128\"", opts)).valid)
+	t.Assert(!t.AssertOk(ValidateJsonWith(ipv6C, "\"2001:db8:::1\"", opts)).valid)
+	let unknownC = MustCompile(t, "{\"format\":\"hostname\"}")
+	t.Assert(t.AssertOk(ValidateJsonWith(unknownC, "\"anything at all\"", opts)).valid)
+}
+
+@Test
+fun TestArrayKeywords(t: ^testing.Test) {
+	ExpectValid(t, "{\"minItems\":1,\"maxItems\":2}", "[1]")
+	ExpectInvalid(t, "{\"minItems\":1}", "[]")
+	ExpectInvalid(t, "{\"maxItems\":2}", "[1,2,3]")
+
+	ExpectValid(t, "{\"prefixItems\":[{\"type\":\"string\"},{\"type\":\"integer\"}],\"items\":false}", "[\"a\",1]")
+	ExpectInvalid(t, "{\"prefixItems\":[{\"type\":\"string\"},{\"type\":\"integer\"}],\"items\":false}", "[\"a\",1,true]")
+	ExpectInvalid(t, "{\"prefixItems\":[{\"type\":\"string\"}]}", "[1]")
+	ExpectValid(t, "{\"prefixItems\":[{\"type\":\"string\"}],\"items\":{\"type\":\"boolean\"}}", "[\"a\",true,false]")
+	ExpectInvalid(t, "{\"prefixItems\":[{\"type\":\"string\"}],\"items\":{\"type\":\"boolean\"}}", "[\"a\",1]")
+	ExpectValid(t, "{\"items\":{\"type\":\"integer\"}}", "[1,2,3]")
+	ExpectInvalid(t, "{\"items\":{\"type\":\"integer\"}}", "[1,\"2\"]")
+
+	ExpectInvalid(t, "{\"uniqueItems\":true}", "[1,2,1]")
+	ExpectInvalid(t, "{\"uniqueItems\":true}", "[1,1.0]")
+	ExpectInvalid(t, "{\"uniqueItems\":true}", "[0,-0.0]")
+	ExpectInvalid(t, "{\"uniqueItems\":true}", "[{\"a\":1,\"b\":2},{\"b\":2,\"a\":1}]")
+	ExpectValid(t, "{\"uniqueItems\":true}", "[1,2,3]")
+	ExpectValid(t, "{\"uniqueItems\":true}", "[{\"a\":1},{\"a\":1.0,\"b\":2}]")
+	ExpectValid(t, "{\"uniqueItems\":false}", "[1,1]")
+
+	ExpectValid(t, "{\"contains\":{\"type\":\"integer\"}}", "[\"a\",1,\"b\"]")
+	ExpectInvalid(t, "{\"contains\":{\"type\":\"integer\"}}", "[\"a\",\"b\"]")
+	ExpectValid(t, "{\"contains\":{\"const\":1},\"minContains\":2,\"maxContains\":3}", "[1,1,2]")
+	ExpectInvalid(t, "{\"contains\":{\"const\":1},\"minContains\":2}", "[1,2]")
+	ExpectInvalid(t, "{\"contains\":{\"const\":1},\"maxContains\":1}", "[1,1]")
+	ExpectValid(t, "{\"contains\":{\"const\":1},\"minContains\":0}", "[]")
+	ExpectInvalid(t, "{\"contains\":false}", "[]")
+	ExpectCompileErr(t, "{\"contains\":true,\"minContains\":-1}", .InvalidSchema)
+	ExpectInvalid(t, "{\"contains\":true,\"minContains\":3,\"maxContains\":2}", "[]")
+}
+
+@Test
+fun TestObjectKeywords(t: ^testing.Test) {
+	let schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"}},\"required\":[\"name\"],\"additionalProperties\":false}"
+	ExpectValid(t, schema, "{\"name\":\"lin\",\"age\":3}")
+	ExpectInvalid(t, schema, "{\"age\":3}")
+	ExpectInvalid(t, schema, "{\"name\":\"lin\",\"extra\":true}")
+	ExpectInvalid(t, "{\"additionalProperties\":{\"type\":\"string\"}}", "{\"a\":1}")
+
+	ExpectInvalid(t, "{\"minProperties\":1}", "{}")
+	ExpectInvalid(t, "{\"maxProperties\":1}", "{\"a\":1,\"b\":2}")
+	ExpectValid(t, "{\"properties\":{\"a\":{\"minimum\":5}}}", "{\"b\":1}")
+	ExpectInvalid(t, "{\"properties\":{\"a\":{\"minimum\":5}}}", "{\"a\":4}")
+
+	ExpectValid(t, "{\"patternProperties\":{\"^x\":{\"type\":\"integer\"}}}", "{\"x1\":1,\"x2\":2,\"y\":\"ok\"}")
+	ExpectInvalid(t, "{\"patternProperties\":{\"^x\":{\"type\":\"integer\"}}}", "{\"x1\":\"no\"}")
+	ExpectInvalid(t, "{\"patternProperties\":{\"^x\":{\"type\":\"integer\"}},\"additionalProperties\":false}", "{\"y\":1}")
+	// Both property and patternProperties apply when both match.
+	ExpectInvalid(t, "{\"properties\":{\"x1\":{\"minimum\":10}},\"patternProperties\":{\"^x\":{\"type\":\"integer\"}}}", "{\"x1\":5}")
+	ExpectInvalid(t, "{\"properties\":{\"x1\":{\"minimum\":10}},\"patternProperties\":{\"^x\":{\"type\":\"integer\"}}}", "{\"x1\":\"str\"}")
+
+	ExpectValid(t, "{\"propertyNames\":{\"pattern\":\"^[a-z]+$\"}}", "{\"abc\":1}")
+	ExpectInvalid(t, "{\"propertyNames\":{\"pattern\":\"^[a-z]+$\"}}", "{\"ABC\":1}")
+
+	ExpectValid(t, "{\"dependentRequired\":{\"credit_card\":[\"billing_address\"]}}", "{\"billing_address\":\"x\"}")
+	ExpectInvalid(t, "{\"dependentRequired\":{\"credit_card\":[\"billing_address\"]}}", "{\"credit_card\":\"1234\"}")
+	ExpectValid(t, "{\"dependentSchemas\":{\"a\":{\"required\":[\"b\"]}}}", "{\"b\":1}")
+	ExpectInvalid(t, "{\"dependentSchemas\":{\"a\":{\"required\":[\"b\"]}}}", "{\"a\":1}")
+	ExpectCompileErr(t, "{\"required\":[1]}", .InvalidSchema)
+	ExpectCompileErr(t, "{\"properties\":[]}", .InvalidSchema)
+}
+
+@Test
+fun TestCombinators(t: ^testing.Test) {
+	ExpectValid(t, "{\"allOf\":[{\"type\":\"integer\"},{\"minimum\":3}]}", "5")
+	ExpectInvalid(t, "{\"allOf\":[{\"type\":\"integer\"},{\"minimum\":3}]}", "1")
+	ExpectValid(t, "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}", "1")
+	ExpectInvalid(t, "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}", "true")
+	ExpectValid(t, "{\"oneOf\":[{\"multipleOf\":3},{\"multipleOf\":5}]}", "9")
+	ExpectInvalid(t, "{\"oneOf\":[{\"multipleOf\":3},{\"multipleOf\":5}]}", "15")
+	ExpectInvalid(t, "{\"oneOf\":[{\"multipleOf\":3},{\"multipleOf\":5}]}", "7")
+	ExpectValid(t, "{\"not\":{\"type\":\"string\"}}", "1")
+	ExpectInvalid(t, "{\"not\":{\"type\":\"string\"}}", "\"x\"")
+
+	let ifThenElse = "{\"if\":{\"properties\":{\"kind\":{\"const\":\"int\"}},\"required\":[\"kind\"]},\"then\":{\"properties\":{\"value\":{\"type\":\"integer\"}}},\"else\":{\"properties\":{\"value\":{\"type\":\"string\"}}}}"
+	ExpectValid(t, ifThenElse, "{\"kind\":\"int\",\"value\":3}")
+	ExpectInvalid(t, ifThenElse, "{\"kind\":\"int\",\"value\":\"x\"}")
+	ExpectValid(t, ifThenElse, "{\"kind\":\"str\",\"value\":\"x\"}")
+	ExpectInvalid(t, ifThenElse, "{\"kind\":\"str\",\"value\":3}")
+	// then/else are ignored without if.
+	ExpectValid(t, "{\"then\":false}", "1")
+	ExpectValid(t, "{\"else\":false}", "1")
+	ExpectCompileErr(t, "{\"anyOf\":[]}", .InvalidSchema)
+	ExpectCompileErr(t, "{\"allOf\":\"x\"}", .InvalidSchema)
+}
+
+@Test
+fun TestLocalRefsDefsRecursionAndEscapes(t: ^testing.Test) {
+	let listSchema = "{\"$defs\":{\"node\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"},\"next\":{\"anyOf\":[{\"type\":\"null\"},{\"$ref\":\"#/$defs/node\"}]}},\"required\":[\"value\"]}},\"$ref\":\"#/$defs/node\"}"
+	ExpectValid(t, listSchema, "{\"value\":1,\"next\":{\"value\":2,\"next\":{\"value\":3,\"next\":null}}}")
+	ExpectInvalid(t, listSchema, "{\"value\":1,\"next\":{\"value\":\"bad\"}}")
+
+	let defsSchema = "{\"definitions\":{\"positive\":{\"type\":\"integer\",\"minimum\":1}},\"propertyNames\":{\"pattern\":\"^[a-z]+$\"},\"additionalProperties\":{\"$ref\":\"#/definitions/positive\"}}"
+	ExpectValid(t, defsSchema, "{\"a\":1,\"b\":2}")
+	ExpectInvalid(t, defsSchema, "{\"a\":0}")
+
+	let escaped = "{\"$defs\":{\"a/b\":{\"type\":\"integer\"},\"c~d\":{\"type\":\"string\"}},\"properties\":{\"num\":{\"$ref\":\"#/$defs/a~1b\"},\"txt\":{\"$ref\":\"#/$defs/c~0d\"}}}"
+	ExpectValid(t, escaped, "{\"num\":1,\"txt\":\"ok\"}")
+	ExpectInvalid(t, escaped, "{\"num\":\"no\"}")
+
+	// $ref with sibling keywords: both apply in Draft 2020-12.
+	let siblings = "{\"$defs\":{\"base\":{\"type\":\"object\"}},\"$ref\":\"#/$defs/base\",\"required\":[\"id\"]}"
+	ExpectValid(t, siblings, "{\"id\":1}")
+	ExpectInvalid(t, siblings, "{}")
+
+	ExpectValid(t, "{\"$defs\":{\"self\":true},\"$ref\":\"#/$defs/self\"}", "1")
+	ExpectCompileErr(t, "{\"$ref\":\"#/$defs/missing\"}", .UnresolvedRef)
+}
+
+@Test
+fun TestRegistryAndRemoteRefRejection(t: ^testing.Test) {
+	ExpectCompileErr(t, "{\"$ref\":\"http://169.254.169.254/latest/meta-data\"}", .UnresolvedRef)
+	ExpectCompileErr(t, "{\"$ref\":\"https://example.com/schema.json\"}", .UnresolvedRef)
+	ExpectCompileErr(t, "{\"$ref\":\"#\"}", .CycleDetected)
+	ExpectCompileErr(t, "{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/b\"},\"b\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}", .CycleDetected)
+
+	var reg = SchemaRegistry.New()
+	t.AssertOk(reg.AddJson("https://example.com/common.json", "{\"$defs\":{\"pos\":{\"type\":\"integer\",\"minimum\":1}},\"$ref\":\"#/$defs/pos\"}"))
+	let c = t.AssertOk(CompileWithRegistry("{\"$ref\":\"https://example.com/common.json\"}", reg))
+	t.Assert(t.AssertOk(ValidateJson(c, "5")).valid)
+	t.Assert(!t.AssertOk(ValidateJson(c, "-1")).valid)
+	let fragC = t.AssertOk(CompileWithRegistry("{\"$ref\":\"https://example.com/common.json#/$defs/pos\"}", reg))
+	t.Assert(t.AssertOk(ValidateJson(fragC, "3")).valid)
+}
+
+@Test
+fun TestValidationErrorPathsAndOptions(t: ^testing.Test) {
+	let schema = "{\"type\":\"object\",\"properties\":{\"a/b\":{\"type\":\"integer\"},\"c~d\":{\"type\":\"string\"}},\"required\":[\"a/b\",\"c~d\"]}"
+	let c = MustCompile(t, schema)
+	let r = MustValidateJson(t, c, "{\"a/b\":\"bad\",\"c~d\":42}")
+	t.Assert(!r.valid)
+	t.Assert(r.errors.Len() == 2, "expected two collected errors, got " + r.errors.Len().ToString())
+	var hasSlash = false
+	var hasTilde = false
+	var i = 0
+	for i < r.errors.Len() {
+		if r.errors[i].instancePath == "/a~1b" {
+			hasSlash = true
+		}
+		if r.errors[i].instancePath == "/c~0d" {
+			hasTilde = true
+		}
+		t.Assert(r.errors[i].schemaPath.StartsWith("#/properties/"))
+		i += 1
+	}
+	t.Assert(hasSlash, "instancePath must escape '/' as '~1'")
+	t.Assert(hasTilde, "instancePath must escape '~' as '~0'")
+
+	let ff = t.AssertOk(ValidateJsonWith(c, "{\"a/b\":\"bad\",\"c~d\":42}", ValidateOptions{ failFast: true }))
+	t.Assert(!ff.valid)
+	t.Assert(ff.errors.Len() == 1, "failFast must stop at first error")
+
+	// maxErrors truncation without OOM.
+	let bigSchema = "{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}"
+	let big = MustCompile(t, bigSchema)
+	let limited = t.AssertOk(ValidateJsonWith(big, "[1,\"a\",\"b\",\"c\",\"d\",\"e\"]", ValidateOptions{ failFast: false; limits: SchemaLimits{ maxErrors: 3 } }))
+	t.Assert(!limited.valid)
+	t.Assert(limited.errors.Len() == 3, "errors must be truncated to maxErrors")
+
+	// ValidateJson rejects duplicate keys via strict std.json.
+	match ValidateJson(t.AssertOk(Compile("true")), "{\"a\":1,\"a\":2}") {
+		.Ok(_) => t.Fail("duplicate keys must be rejected")
+		.Err(e) => t.Assert(e.kind == .InvalidJson)
+	}
+}
+
+@Test
+fun TestCompileLimitsAndDepth(t: ^testing.Test) {
+	ExpectCompileErr(t, "{\"type\":", .InvalidJson)
+	ExpectCompileErr(t, "{\"type\":\"string\",\"type\":\"string\"}", .InvalidJson)
+	ExpectCompileErr(t, "[1,2,3]", .InvalidSchema)
+	ExpectCompileErr(t, "{\"properties\":{\"a\":{\"properties\":{\"b\":{\"pattern\":\"[\"}}}}}", .InvalidRegex)
+
+	// Schema bytes limit.
+	let schemaOver = "{\"description\":\"" + "x".Repeat(200) + "\"}"
+	match CompileWithLimits(schemaOver, SchemaLimits{ maxSchemaBytes: 64 }) {
+		.Ok(_) => t.Fail("expected maxSchemaBytes LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// maxNodes limit before allocation.
+	match CompileWithLimits("{\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"integer\"}}}", SchemaLimits{ maxNodes: 2 }) {
+		.Ok(_) => t.Fail("expected maxNodes LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// Regex pattern byte length limit.
+	match CompileWithLimits("{\"pattern\":\"abcdefghij\"}", SchemaLimits{ maxRegexBytes: 4 }) {
+		.Ok(_) => t.Fail("expected maxRegexBytes LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	// 130-level nested schema JSON is rejected as LimitExceeded; 100-level compiles.
+	let deepSchema = NestedNotSchemaJson(130)
+	match Compile(deepSchema) {
+		.Ok(_) => t.Fail("expected 130-level schema JSON LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+	let okDeep = NestedNotSchemaJson(100)
+	match Compile(okDeep) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("100-level schema JSON must compile: " + e.ToString())
+	}
+
+	// maxRefHops budget.
+	var chain = "{\"$defs\":{"
+	var sb = StringBuilder.New()
+	sb.Append(chain)
+	var i = 0
+	for i < 70 {
+		sb.Append("\"d" + i.ToString() + "\":{\"$ref\":\"#/$defs/d" + (i + 1).ToString() + "\"},")
+		i += 1
+	}
+	sb.Append("\"d70\":true},\"$ref\":\"#/$defs/d0\"}")
+	match Compile(sb.Build()) {
+		.Ok(_) => t.Fail("expected maxRefHops LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "got " + e.ToString())
+	}
+}
+
+fun NestedNotSchemaJson(depth: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < depth {
+		sb.Append("{\"not\":")
+		i += 1
+	}
+	sb.Append("true")
+	i = 0
+	for i < depth {
+		sb.Append("}")
+		i += 1
+	}
+	sb.Build()
+}
+
+fun NestedArraysJson(depth: I64) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < depth {
+		sb.Append("[")
+		i += 1
+	}
+	i = 0
+	for i < depth {
+		sb.Append("]")
+		i += 1
+	}
+	sb.Build()
+}
+
+@Test
+fun TestInstanceDepthAndUniqueLimit(t: ^testing.Test) {
+	let deepInstance = "{\"type\":\"array\"}"
+	let c = MustCompile(t, deepInstance)
+	match ValidateJson(c, NestedArraysJson(130)) {
+		.Ok(_) => t.Fail("expected 130-level instance JSON LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+
+	let nestedObjSchema = "{\"$defs\":{\"node\":{\"type\":\"object\",\"properties\":{\"next\":{\"$ref\":\"#/$defs/node\"}}}},\"$ref\":\"#/$defs/node\"}"
+	let recur = MustCompile(t, nestedObjSchema)
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 126 {
+		sb.Append("{\"next\":")
+		i += 1
+	}
+	sb.Append("{}")
+	i = 0
+	for i < 126 {
+		sb.Append("}")
+		i += 1
+	}
+	// JSON parse depth stays under 128, evaluation depth crosses maxEvalDepth=128.
+	match ValidateJson(recur, sb.Build()) {
+		.Ok(_) => t.Fail("expected evaluation LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "got " + e.ToString())
+	}
+
+	// uniqueItems over maxUniqueItemsCheck (default 10000) is rejected before quadratic work.
+	let uniqueSchema = MustCompile(t, "{\"type\":\"array\",\"uniqueItems\":true}")
+	var arrSb = StringBuilder.New()
+	arrSb.Append("[")
+	var ui = 0
+	for ui < 10001 {
+		if ui > 0 {
+			arrSb.Append(",")
+		}
+		arrSb.Append(ui.ToString())
+		ui += 1
+	}
+	arrSb.Append("]")
+	match ValidateJson(uniqueSchema, arrSb.Build()) {
+		.Ok(_) => t.Fail("expected uniqueItems LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "got " + e.ToString())
+	}
+}

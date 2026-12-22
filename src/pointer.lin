@@ -1,0 +1,383 @@
+//! RFC 6901 JSON Pointer helpers, deep JSON equality, and deterministic value hashing.
+
+import core.math
+import std.hash
+import std.json
+
+fun IsDigitByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return 10 + (b - b'a') as I64 }
+	if b >= b'A' && b <= b'F' { return 10 + (b - b'A') as I64 }
+	-1
+}
+
+/// Escapes one JSON Pointer reference token (`~` -> `~0`, `/` -> `~1`).
+pub fun EncodeToken(token: String) -> String {
+	let sb = StringBuilder.WithCapacity(token.Len() + 8)
+	var i = 0
+	for i < token.Len() {
+		let b = token.ByteAt(i)
+		if b == b'~' {
+			sb.Append("~0")
+		} else if b == b'/' {
+			sb.Append("~1")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Decodes one JSON Pointer reference token, rejecting malformed `~` escapes.
+pub fun DecodeToken(token: String) -> String ! SchemaError {
+	let sb = StringBuilder.WithCapacity(token.Len())
+	var i = 0
+	for i < token.Len() {
+		let b = token.ByteAt(i)
+		if b == b'~' {
+			if i + 1 >= token.Len() {
+				return .Err(SchemaError{
+					kind: .InvalidSchema
+					message: "truncated '~' escape in JSON Pointer token"
+				})
+			}
+			let n = token.ByteAt(i + 1)
+			if n == b'0' {
+				sb.AppendByte(b'~')
+				i += 2
+			} else if n == b'1' {
+				sb.AppendByte(b'/')
+				i += 2
+			} else {
+				return .Err(SchemaError{
+					kind: .InvalidSchema
+					message: "invalid '~' escape in JSON Pointer token"
+				})
+			}
+			continue
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	.Ok(sb.Build())
+}
+
+/// Parses an RFC 6901 JSON Pointer into decoded reference tokens.
+pub fun ParsePointer(pointer: String) -> List[String] ! SchemaError {
+	var tokens: List[String] = []
+	if pointer.Len() == 0 { return .Ok(tokens) }
+	if pointer.ByteAt(0) != b'/' {
+		return .Err(SchemaError{
+			kind: .InvalidSchema
+			message: "JSON Pointer must be empty or start with '/'"
+		})
+	}
+	var start: I64 = 1
+	var i: I64 = 1
+	for i <= pointer.Len() {
+		if i == pointer.Len() || pointer.ByteAt(i) == b'/' {
+			let raw = pointer.Slice(start, i)
+			tokens.Push(try DecodeToken(raw))
+			start = i + 1
+		}
+		i += 1
+	}
+	.Ok(tokens)
+}
+
+/// Formats decoded reference tokens back into a canonical RFC 6901 JSON Pointer.
+pub fun FormatPointer(tokens: List[String]) -> String {
+	if tokens.Len() == 0 { return "" }
+	let sb = StringBuilder.WithCapacity(tokens.Len() * 8)
+	var i = 0
+	for i < tokens.Len() {
+		sb.AppendByte(b'/')
+		sb.Append(EncodeToken(tokens[i]))
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Resolves an RFC 6901 JSON Pointer against a JSON value.
+pub fun ResolvePointer(root: json.JsonValue, pointer: String) -> json.JsonValue ! SchemaError {
+	let tokens = try ParsePointer(pointer)
+	var cur = root
+	var ti = 0
+	for ti < tokens.Len() {
+		let tok = tokens[ti]
+		match cur {
+			.Obj(m) => {
+				match m.Get(tok) {
+					.Some(v) => {
+						cur = v
+					}
+					.None => {
+						return .Err(SchemaError{
+							kind: .UnresolvedRef
+							message: "JSON Pointer property not found: " + tok
+							path: pointer
+						})
+					}
+				}
+			}
+			.Arr(items) => {
+				if tok.Len() == 0 {
+					return .Err(SchemaError{
+						kind: .UnresolvedRef
+						message: "empty array index in JSON Pointer"
+						path: pointer
+					})
+				}
+				if tok.Len() > 1 && tok.ByteAt(0) == b'0' {
+					return .Err(SchemaError{
+						kind: .UnresolvedRef
+						message: "array index has leading zero in JSON Pointer"
+						path: pointer
+					})
+				}
+				var idx: I64 = 0
+				var k = 0
+				for k < tok.Len() {
+					let b = tok.ByteAt(k)
+					if !IsDigitByte(b) {
+						return .Err(SchemaError{
+							kind: .UnresolvedRef
+							message: "non-numeric array index in JSON Pointer"
+							path: pointer
+						})
+					}
+					if idx > 922337203685477580 {
+						return .Err(SchemaError{
+							kind: .UnresolvedRef
+							message: "array index overflow in JSON Pointer"
+							path: pointer
+						})
+					}
+					idx = idx * 10 + (b - b'0') as I64
+					k += 1
+				}
+				if idx < 0 || idx >= items.Len() {
+					return .Err(SchemaError{
+						kind: .UnresolvedRef
+						message: "JSON Pointer array index out of bounds"
+						path: pointer
+					})
+				}
+				cur = items[idx]
+			}
+			_ => {
+				return .Err(SchemaError{
+					kind: .UnresolvedRef
+					message: "JSON Pointer traverses a scalar value"
+					path: pointer
+				})
+			}
+		}
+		ti += 1
+	}
+	.Ok(cur)
+}
+
+/// Decodes `%XX` escapes in a URI fragment for `$ref` JSON Pointer resolution.
+pub fun PercentDecode(s: String) -> String ! SchemaError {
+	if !s.Contains("%") { return .Ok(s) }
+	let bytes: List[U8] = []
+	var i = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b == b'%' {
+			if i + 2 >= s.Len() {
+				return .Err(SchemaError{
+					kind: .InvalidSchema
+					message: "truncated percent escape in $ref fragment"
+				})
+			}
+			let hi = HexVal(s.ByteAt(i + 1))
+			let lo = HexVal(s.ByteAt(i + 2))
+			if hi < 0 || lo < 0 {
+				return .Err(SchemaError{
+					kind: .InvalidSchema
+					message: "invalid percent escape in $ref fragment"
+				})
+			}
+			bytes.Push((hi * 16 + lo) as U8)
+			i += 3
+		} else {
+			bytes.Push(b)
+			i += 1
+		}
+	}
+	.Ok(String.FromBytes(bytes.AsSlice()))
+}
+
+fun FloatEqualsInt(f: F64, i: I64) -> Bool {
+	if !math.IsFinite(f) { return false }
+	if f != math.Trunc(f) { return false }
+	let limit = 9223372036854775808.0
+	if f >= limit { return false }
+	if f < -limit { return false }
+	if f == -limit { return i == -9223372036854775807 - 1 }
+	f as I64 == i
+}
+
+/// Deep JSON value equality: numeric `1` equals `1.0`, object key order is ignored.
+pub fun JsonDeepEqual(a: json.JsonValue, b: json.JsonValue) -> Bool {
+	match a {
+		.Null => {
+			match b {
+				.Null => true
+				_ => false
+			}
+		}
+		.Bool(x) => {
+			match b {
+				.Bool(y) => x == y
+				_ => false
+			}
+		}
+		.Int(x) => {
+			match b {
+				.Int(y) => x == y
+				.Float(y) => FloatEqualsInt(y, x)
+				_ => false
+			}
+		}
+		.Float(x) => {
+			match b {
+				.Float(y) => x == y
+				.Int(y) => FloatEqualsInt(x, y)
+				_ => false
+			}
+		}
+		.Str(x) => {
+			match b {
+				.Str(y) => x == y
+				_ => false
+			}
+		}
+		.Arr(xs) => {
+			match b {
+				.Arr(ys) => {
+					if xs.Len() != ys.Len() { return false }
+					var i = 0
+					for i < xs.Len() {
+						if !JsonDeepEqual(xs[i], ys[i]) { return false }
+						i += 1
+					}
+					true
+				}
+				_ => false
+			}
+		}
+		.Obj(xm) => {
+			match b {
+				.Obj(ym) => {
+					if xm.Len() != ym.Len() { return false }
+					let ks = xm.Keys()
+					var i = 0
+					for i < ks.Len() {
+						let k = ks[i]
+						let xv = match xm.Get(k) {
+							.Some(v) => v
+							.None => json.JsonValue.Null
+						}
+						match ym.Get(k) {
+							.Some(yv) => {
+								if !JsonDeepEqual(xv, yv) { return false }
+							}
+							.None => {
+								return false
+							}
+						}
+						i += 1
+					}
+					true
+				}
+				_ => false
+			}
+		}
+	}
+}
+
+fun AppendCanonicalValue(sb: StringBuilder, v: json.JsonValue) {
+	match v {
+		.Null => sb.Append("n;")
+		.Bool(b) => {
+			if b {
+				sb.Append("b1;")
+			} else {
+				sb.Append("b0;")
+			}
+		}
+		.Int(i) => {
+			sb.Append("i")
+			sb.AppendI64(i)
+			sb.Append(";")
+		}
+		.Float(f) => {
+			if math.IsFinite(f) && f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+				let iv: I64 = if f == -9223372036854775808.0 { -9223372036854775807 - 1 } else { f as I64 }
+				sb.Append("i")
+				sb.AppendI64(iv)
+				sb.Append(";")
+			} else {
+				sb.Append("f")
+				sb.AppendF64(f)
+				sb.Append(";")
+			}
+		}
+		.Str(s) => {
+			sb.Append("s")
+			sb.AppendI64(s.Len())
+			sb.Append(":")
+			sb.Append(s)
+		}
+		.Arr(items) => {
+			sb.Append("a")
+			sb.AppendI64(items.Len())
+			sb.Append("[")
+			var i = 0
+			for i < items.Len() {
+				AppendCanonicalValue(sb, items[i])
+				i += 1
+			}
+			sb.Append("]")
+		}
+		.Obj(m) => {
+			let ks = m.Keys()
+			ks.Sort()
+			sb.Append("o")
+			sb.AppendI64(ks.Len())
+			sb.Append("{")
+			var i = 0
+			for i < ks.Len() {
+				let k = ks[i]
+				sb.Append("k")
+				sb.AppendI64(k.Len())
+				sb.Append(":")
+				sb.Append(k)
+				let val = match m.Get(k) {
+					.Some(x) => x
+					.None => json.JsonValue.Null
+				}
+				AppendCanonicalValue(sb, val)
+				i += 1
+			}
+			sb.Append("}")
+		}
+	}
+}
+
+/// Deterministic 64-bit hash compatible with `JsonDeepEqual` (equal values hash equally).
+pub fun JsonValueHash(v: json.JsonValue) -> U64 {
+	let sb = StringBuilder.WithCapacity(64)
+	AppendCanonicalValue(sb, v)
+	let key = sb.Build()
+	let bytes = key.Bytes()
+	hash.Fnv1a64(bytes)
+}

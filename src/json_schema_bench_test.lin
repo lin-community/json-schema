@@ -1,0 +1,120 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.strings
+import std.testing
+
+const BENCH_SMALL_NO_PATTERN_SCHEMA: String = "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\",\"address\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":40},\"email\":{\"type\":\"string\",\"minLength\":15,\"maxLength\":120},\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},\"age\":{\"type\":\"integer\",\"minimum\":18,\"maximum\":120},\"address\":{\"type\":\"object\",\"required\":[\"city\",\"zip\"],\"properties\":{\"city\":{\"type\":\"string\",\"minLength\":2},\"zip\":{\"type\":\"string\",\"minLength\":5,\"maxLength\":5}},\"additionalProperties\":false}},\"additionalProperties\":false}"
+
+const BENCH_MEDIUM_SCHEMA_A: String = "{\"$defs\":{\"address\":{\"type\":\"object\",\"required\":[\"city\",\"zip\"],\"properties\":{\"city\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":64},\"zip\":{\"type\":\"string\",\"pattern\":\"^[0-9]{5}$\"}},\"additionalProperties\":false}},\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\",\"address\",\"tags\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000000},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":80,\"pattern\":\"^[A-Za-z][A-Za-z .'-]*$\"},\"email\":{\"type\":\"string\",\"maxLength\":120,\"pattern\":\"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}$\"},\"role\":{\"enum\":[\"admin\",\"editor\",\"viewer\"]},\"age\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":150},\"score\":{\"type\":\"number\",\"minimum\":0,\"maximum\":100,\"multipleOf\":0.5},\"address\":{\"$ref\":\"#/$defs/address\"},\"tags\":{\"type\":\"array\",\"uniqueItems\":true,\"maxItems\":16,\"items\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":24}},\"nickname\":{\"type\":[\"string\",\"null\"],\"maxLength\":40}},\"patternProperties\":{\"^x_\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+
+const BENCH_MEDIUM_SCHEMA_B: String = "{\"$defs\":{\"event\":{\"type\":\"object\",\"required\":[\"kind\",\"ts\",\"payload\"],\"properties\":{\"kind\":{\"enum\":[\"click\",\"view\",\"purchase\"]},\"ts\":{\"type\":\"integer\",\"minimum\":0},\"payload\":{\"type\":\"object\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]}}}}},\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/event\"},\"maxItems\":1000}"
+
+const BENCH_MEDIUM_SCHEMA_C: String = "{\"allOf\":[{\"type\":\"object\",\"required\":[\"id\",\"status\"]},{\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":8,\"maxLength\":36,\"pattern\":\"^[a-z0-9-]+$\"},\"status\":{\"enum\":[\"pending\",\"active\",\"closed\"]},\"items\":{\"type\":\"array\",\"minItems\":0,\"maxItems\":32,\"items\":{\"type\":\"object\",\"required\":[\"sku\",\"qty\"],\"properties\":{\"sku\":{\"type\":\"string\",\"pattern\":\"^[A-Z0-9-]{4,24}$\"},\"qty\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":999}}}}}],\"anyOf\":[{\"properties\":{\"status\":{\"const\":\"pending\"}}},{\"properties\":{\"status\":{\"const\":\"active\"}}},{\"properties\":{\"status\":{\"const\":\"closed\"}}}]}"
+
+const BENCH_SMALL_OBJECT_SCHEMA: String = "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\",\"address\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":40,\"pattern\":\"^[A-Za-z][A-Za-z ]*$\"},\"email\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}$\"},\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},\"age\":{\"type\":\"integer\",\"minimum\":18,\"maximum\":120},\"address\":{\"type\":\"object\",\"required\":[\"city\",\"zip\"],\"properties\":{\"city\":{\"type\":\"string\",\"minLength\":2},\"zip\":{\"type\":\"string\",\"pattern\":\"^[0-9]{5}$\"}},\"additionalProperties\":false}},\"additionalProperties\":false}"
+
+const BENCH_VALID_OBJECT: String = "{\"id\":42,\"name\":\"Lin User\",\"email\":\"lin.user@example.com\",\"role\":\"admin\",\"age\":34,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}"
+const BENCH_INVALID_OBJECT: String = "{\"id\":0,\"name\":\"Lin User\",\"email\":\"lin.user@example.com\",\"role\":\"admin\",\"age\":34,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}"
+
+fun BenchKeepResult(b: ^testing.Bench, compiled: CompiledSchema, value: json.JsonValue, opts: ValidateOptions) {
+	match ValidateWith(compiled, value, opts) {
+		.Ok(r) => b.Keep(if r.valid { 1 + r.errors.Len() } else { 100 + r.errors.Len() })
+		.Err(_) => b.Keep(-1)
+	}
+}
+
+fun BenchBuildArrayJson(count: I64) -> String {
+	let sb = StringBuilder.WithCapacity(count * 140)
+	sb.Append("[")
+	var i = 0
+	for i < count {
+		if i > 0 {
+			sb.Append(",")
+		}
+		sb.Append("{\"id\":")
+		sb.AppendI64(i + 1)
+		sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+		sb.AppendI64(i)
+		sb.Append("@example.com\",\"role\":\"user\",\"age\":")
+		sb.AppendI64(18 + i % 50)
+		sb.Append(",\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+		i += 1
+	}
+	sb.Append("]")
+	sb.Build()
+}
+
+@Bench
+fun BenchCompileMediumSchema(b: ^testing.Bench) {
+	let samples: List[String] = [BENCH_MEDIUM_SCHEMA_A, BENCH_MEDIUM_SCHEMA_B, BENCH_MEDIUM_SCHEMA_C]
+	let idx = box (0 as I64)
+	b.SetBytes(BENCH_MEDIUM_SCHEMA_A.Len())
+	b.Iter(() => {
+		let k = *idx % samples.Len()
+		*idx = *idx + 1
+		let src = samples[k]
+		match Compile(src) {
+			.Ok(c) => b.Keep(c.nodes.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchValidateSmallObjectValid(b: ^testing.Bench) {
+	let compiled = match Compile(BENCH_SMALL_OBJECT_SCHEMA) {
+		.Ok(c) => c
+		.Err(_) => panic "bench schema failed to compile"
+	}
+	let value = match json.Parse(BENCH_VALID_OBJECT) {
+		.Ok(v) => v
+		.Err(_) => panic "bench instance failed to parse"
+	}
+	let opts = ValidateOptions{ failFast: false }
+	b.Iter(() => { BenchKeepResult(b, compiled, value, opts) })
+}
+
+@Bench
+fun BenchValidateFailFastInvalid(b: ^testing.Bench) {
+	let compiled = match Compile(BENCH_SMALL_OBJECT_SCHEMA) {
+		.Ok(c) => c
+		.Err(_) => panic "bench schema failed to compile"
+	}
+	let value = match json.Parse(BENCH_INVALID_OBJECT) {
+		.Ok(v) => v
+		.Err(_) => panic "bench instance failed to parse"
+	}
+	let opts = ValidateOptions{ failFast: true }
+	b.Iter(() => { BenchKeepResult(b, compiled, value, opts) })
+}
+
+@Bench
+fun BenchValidate1000ArrayItems(b: ^testing.Bench) {
+	let compiled = match Compile("{\"type\":\"array\",\"items\":" + BENCH_SMALL_OBJECT_SCHEMA + "}") {
+		.Ok(c) => c
+		.Err(_) => panic "bench array schema failed to compile"
+	}
+	let src = BenchBuildArrayJson(1000)
+	let value = match json.Parse(src) {
+		.Ok(v) => v
+		.Err(_) => panic "bench array instance failed to parse"
+	}
+	let opts = ValidateOptions{ failFast: false }
+	b.SetBytes(src.Len())
+	b.Iter(() => { BenchKeepResult(b, compiled, value, opts) })
+}
+
+@Bench
+fun BenchValidateSmallObjectNoPattern(b: ^testing.Bench) {
+	let compiled = match Compile(BENCH_SMALL_NO_PATTERN_SCHEMA) {
+		.Ok(c) => c
+		.Err(_) => panic "bench no-pattern schema failed to compile"
+	}
+	let value = match json.Parse(BENCH_VALID_OBJECT) {
+		.Ok(v) => v
+		.Err(_) => panic "bench no-pattern instance failed to parse"
+	}
+	let opts = ValidateOptions{ failFast: false }
+	b.Iter(() => { BenchKeepResult(b, compiled, value, opts) })
+}

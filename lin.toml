@@ -1,8 +1,8 @@
 [package]
 name = "json-schema"
-version = "0.1.0"
+version = "0.1.1"
 entry = "src"
-lin = ">=0.20.0"
+lin = ">=0.21.0"
 description = "Pure-Lin JSON Schema Draft 2020-12 compiler and validator with a flat arena, precompiled regex patterns, and structured validation errors."
 description_zh = "纯 Lin JSON Schema Draft 2020-12 编译器与校验器，采用扁平 Arena、预编译正则与结构化校验错误报告。"
 license = "Apache-2.0"

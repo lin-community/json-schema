@@ -1,6 +1,6 @@
 [package]
 name = "json-schema"
-version = "0.1.1"
+version = "0.1.2"
 entry = "src"
 lin = ">=0.21.0"
 description = "Pure-Lin JSON Schema Draft 2020-12 compiler and validator with a flat arena, precompiled regex patterns, and structured validation errors."

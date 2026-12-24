@@ -1,0 +1,468 @@
+//! Keyword compilation helpers for the Flat-Arena JSON Schema Draft 2020-12 compiler.
+
+import std.json
+import regex
+
+def Compiler {
+	fun CompileValueKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], key: String) -> SchemaNode ! SchemaError {
+		var node = inNode
+		// type
+		if let .Some(tv) = m.Get("type") {
+			var mask: U32 = 0u32
+			var anyType = false
+			match tv {
+				.Str(name) => {
+					let bit = TypeBitFromName(name)
+					if bit == 0u32 {
+						return .Err(SchemaError{
+							kind: .InvalidSchema
+							message: "unknown type name '" + name + "'"
+							path: key + "/type"
+						})
+					}
+					mask = bit
+					anyType = true
+				}
+				.Arr(names) => {
+					if names.Len() == 0 {
+						return .Err(SchemaError{
+							kind: .InvalidSchema
+							message: "type array must not be empty"
+							path: key + "/type"
+						})
+					}
+					var ni = 0
+					for ni < names.Len() {
+						let nm = match names[ni] {
+							.Str(s) => s
+							_ => {
+								return .Err(SchemaError{
+									kind: .InvalidSchema
+									message: "type array entries must be strings"
+									path: key + "/type"
+								})
+							}
+						}
+						let bit = TypeBitFromName(nm)
+						if bit == 0u32 {
+							return .Err(SchemaError{
+								kind: .InvalidSchema
+								message: "unknown type name '" + nm + "'"
+								path: key + "/type"
+							})
+						}
+						mask = mask | bit
+						anyType = true
+						ni += 1
+					}
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "type must be a string or string array"
+						path: key + "/type"
+					})
+				}
+			}
+			node.typeRestricted = anyType
+			node.typeMask = mask
+		}
+
+		// const / enum
+		if let .Some(cv) = m.Get("const") {
+			node.hasConst = true
+			node.constValue = cv
+		}
+		if let .Some(ev) = m.Get("enum") {
+			match ev {
+				.Arr(items) => {
+					node.hasEnum = true
+					node.enumValues = items
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "enum must be an array"
+						path: key + "/enum"
+					})
+				}
+			}
+		}
+		.Ok(node)
+	}
+
+	fun CompileNumberKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], key: String) -> SchemaNode ! SchemaError {
+		var node = inNode
+		let minB = try ReadNumberKeyword(m, "minimum", key)
+		if minB.present {
+			node.hasMinimum = true
+			node.minimumIsInt = minB.isInt
+			node.minimumInt = minB.iv
+			node.minimumF = minB.fv
+		}
+		let maxB = try ReadNumberKeyword(m, "maximum", key)
+		if maxB.present {
+			node.hasMaximum = true
+			node.maximumIsInt = maxB.isInt
+			node.maximumInt = maxB.iv
+			node.maximumF = maxB.fv
+		}
+		let exMinB = try ReadNumberKeyword(m, "exclusiveMinimum", key)
+		if exMinB.present {
+			node.hasExclusiveMinimum = true
+			node.exclusiveMinimumIsInt = exMinB.isInt
+			node.exclusiveMinimumInt = exMinB.iv
+			node.exclusiveMinimumF = exMinB.fv
+		}
+		let exMaxB = try ReadNumberKeyword(m, "exclusiveMaximum", key)
+		if exMaxB.present {
+			node.hasExclusiveMaximum = true
+			node.exclusiveMaximumIsInt = exMaxB.isInt
+			node.exclusiveMaximumInt = exMaxB.iv
+			node.exclusiveMaximumF = exMaxB.fv
+		}
+		let mulB = try ReadNumberKeyword(m, "multipleOf", key)
+		if mulB.present {
+			if mulB.isInt {
+				if mulB.iv <= 0 {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "multipleOf must be greater than 0"
+						path: key + "/multipleOf"
+					})
+				}
+			} else {
+				if !(mulB.fv > 0.0) {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "multipleOf must be greater than 0"
+						path: key + "/multipleOf"
+					})
+				}
+			}
+			node.hasMultipleOf = true
+			node.multipleOfIsInt = mulB.isInt
+			node.multipleOfInt = mulB.iv
+			node.multipleOfF = mulB.fv
+		}
+		.Ok(node)
+	}
+
+	fun CompileStringKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], key: String) -> SchemaNode ! SchemaError {
+		var node = inNode
+		let minLenB = try ReadNonNegIntKeyword(m, "minLength", key)
+		if minLenB.present {
+			node.minLength = minLenB.val
+		}
+		let maxLenB = try ReadNonNegIntKeyword(m, "maxLength", key)
+		if maxLenB.present {
+			node.maxLength = maxLenB.val
+		}
+		if let .Some(pv) = m.Get("pattern") {
+			let pat = match pv {
+				.Str(s) => s
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "pattern must be a string"
+						path: key + "/pattern"
+					})
+				}
+			}
+			if pat.Len() > self.limits.maxRegexBytes {
+				return .Err(SchemaError{
+					kind: .LimitExceeded
+					message: "pattern exceeds maxRegexBytes"
+					path: key + "/pattern"
+				})
+			}
+			match regex.Compile(pat) {
+				.Ok(re) => {
+					let ridx = self.regexes.Len() as I32
+					self.regexes.Push(re)
+					node.patternIdx = ridx
+				}
+				.Err(e) => {
+					return .Err(SchemaError{ kind: .InvalidRegex; message: e.ToString(); path: key + "/pattern" })
+				}
+			}
+		}
+		if let .Some(fv) = m.Get("format") {
+			let fname = match fv {
+				.Str(s) => s
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "format must be a string"
+						path: key + "/format"
+					})
+				}
+			}
+			node.formatKind = ParseFormatKind(fname)
+		}
+		.Ok(node)
+	}
+
+	fun CompileArrayKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], base: String, pointer: String, depth: I64, key: String) -> SchemaNode ! SchemaError {
+		var node = inNode
+		node.prefixItems = try self.CompileIdList(m, "prefixItems", base, pointer, depth, true)
+		if let .Some(iv) = m.Get("items") {
+			let childPtr = pointer + "/items"
+			node.itemsNode = try self.CompileChild(iv, base, childPtr, depth + 1)
+		}
+		let minItemsB = try ReadNonNegIntKeyword(m, "minItems", key)
+		if minItemsB.present {
+			node.minItems = minItemsB.val
+		}
+		let maxItemsB = try ReadNonNegIntKeyword(m, "maxItems", key)
+		if maxItemsB.present {
+			node.maxItems = maxItemsB.val
+		}
+		if let .Some(uv) = m.Get("uniqueItems") {
+			match uv {
+				.Bool(b) => {
+					node.uniqueItems = b
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "uniqueItems must be a boolean"
+						path: key + "/uniqueItems"
+					})
+				}
+			}
+		}
+		if let .Some(cv) = m.Get("contains") {
+			node.containsNode = try self.CompileChild(cv, base, pointer + "/contains", depth + 1)
+		}
+		let minCB = try ReadNonNegIntKeyword(m, "minContains", key)
+		if minCB.present {
+			node.minContains = minCB.val
+		}
+		let maxCB = try ReadNonNegIntKeyword(m, "maxContains", key)
+		if maxCB.present {
+			node.maxContains = maxCB.val
+		}
+		.Ok(node)
+	}
+
+	fun CompileObjectKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], base: String, pointer: String, depth: I64, key: String) -> SchemaNode ! SchemaError {
+		var node = inNode
+		if let .Some(pv) = m.Get("properties") {
+			match pv {
+				.Obj(props) => {
+					let ks = props.Keys()
+					ks.Sort()
+					var ki = 0
+					for ki < ks.Len() {
+						let k = ks[ki]
+						let childVal = match props.Get(k) {
+							.Some(x) => x
+							.None => json.JsonValue.Null
+						}
+						let childPtr = AppendSeg(AppendSeg(pointer, "properties"), k)
+						let childId = try self.CompileChild(childVal, base, childPtr, depth + 1)
+						node.properties.Push(PropEntry{ key: k; node: childId })
+						ki += 1
+					}
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "properties must be an object"
+						path: key + "/properties"
+					})
+				}
+			}
+		}
+		if let .Some(ppv) = m.Get("patternProperties") {
+			match ppv {
+				.Obj(pprops) => {
+					let ks = pprops.Keys()
+					ks.Sort()
+					var ki = 0
+					for ki < ks.Len() {
+						let pat = ks[ki]
+						if pat.Len() > self.limits.maxRegexBytes {
+							return .Err(SchemaError{
+								kind: .LimitExceeded
+								message: "patternProperties regex exceeds maxRegexBytes"
+								path: key + "/patternProperties"
+							})
+						}
+						let childVal = match pprops.Get(pat) {
+							.Some(x) => x
+							.None => json.JsonValue.Null
+						}
+						let childPtr = AppendSeg(AppendSeg(pointer, "patternProperties"), pat)
+						let childId = try self.CompileChild(childVal, base, childPtr, depth + 1)
+						match regex.Compile(pat) {
+							.Ok(re) => {
+								let ridx = self.regexes.Len() as I32
+								self.regexes.Push(re)
+								node.patternProps.Push(PatternProp{ pattern: pat; regexIdx: ridx; node: childId })
+							}
+							.Err(e) => {
+								return .Err(SchemaError{
+									kind: .InvalidRegex
+									message: e.ToString()
+									path: key + "/patternProperties"
+								})
+							}
+						}
+						ki += 1
+					}
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "patternProperties must be an object"
+						path: key + "/patternProperties"
+					})
+				}
+			}
+		}
+		if let .Some(av) = m.Get("additionalProperties") {
+			node.additionalPropsNode = try self.CompileChild(av, base, pointer + "/additionalProperties", depth + 1)
+		}
+		if let .Some(rv) = m.Get("required") {
+			match rv {
+				.Arr(items) => {
+					var ri = 0
+					for ri < items.Len() {
+						let nm = match items[ri] {
+							.Str(s) => s
+							_ => {
+								return .Err(SchemaError{
+									kind: .InvalidSchema
+									message: "required entries must be strings"
+									path: key + "/required"
+								})
+							}
+						}
+						node.required.Push(nm)
+						ri += 1
+					}
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "required must be an array"
+						path: key + "/required"
+					})
+				}
+			}
+		}
+		let minPropsB = try ReadNonNegIntKeyword(m, "minProperties", key)
+		if minPropsB.present {
+			node.minProperties = minPropsB.val
+		}
+		let maxPropsB = try ReadNonNegIntKeyword(m, "maxProperties", key)
+		if maxPropsB.present {
+			node.maxProperties = maxPropsB.val
+		}
+		if let .Some(pnv) = m.Get("propertyNames") {
+			node.propertyNamesNode = try self.CompileChild(pnv, base, pointer + "/propertyNames", depth + 1)
+		}
+		if let .Some(drv) = m.Get("dependentRequired") {
+			match drv {
+				.Obj(deps) => {
+					let ks = deps.Keys()
+					ks.Sort()
+					var ki = 0
+					for ki < ks.Len() {
+						let k = ks[ki]
+						let dv = match deps.Get(k) {
+							.Some(x) => x
+							.None => json.JsonValue.Null
+						}
+						var names: List[String] = []
+						match dv {
+							.Arr(items) => {
+								var ii = 0
+								for ii < items.Len() {
+									let nm = match items[ii] {
+										.Str(s) => s
+										_ => {
+											return .Err(SchemaError{
+												kind: .InvalidSchema
+												message: "dependentRequired entries must be string arrays"
+												path: key + "/dependentRequired"
+											})
+										}
+									}
+									names.Push(nm)
+									ii += 1
+								}
+							}
+							_ => {
+								return .Err(SchemaError{
+									kind: .InvalidSchema
+									message: "dependentRequired entries must be string arrays"
+									path: key + "/dependentRequired"
+								})
+							}
+						}
+						node.depRequired.Push(DepReq{ key: k; required: names })
+						ki += 1
+					}
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "dependentRequired must be an object"
+						path: key + "/dependentRequired"
+					})
+				}
+			}
+		}
+		if let .Some(dsv) = m.Get("dependentSchemas") {
+			match dsv {
+				.Obj(deps) => {
+					let ks = deps.Keys()
+					ks.Sort()
+					var ki = 0
+					for ki < ks.Len() {
+						let k = ks[ki]
+						let sv = match deps.Get(k) {
+							.Some(x) => x
+							.None => json.JsonValue.Null
+						}
+						let childPtr = AppendSeg(AppendSeg(pointer, "dependentSchemas"), k)
+						let childId = try self.CompileChild(sv, base, childPtr, depth + 1)
+						node.depSchemas.Push(DepSchema{ key: k; node: childId })
+						ki += 1
+					}
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "dependentSchemas must be an object"
+						path: key + "/dependentSchemas"
+					})
+				}
+			}
+		}
+		.Ok(node)
+	}
+
+	fun CompileCombinatorKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], base: String, pointer: String, depth: I64) -> SchemaNode ! SchemaError {
+		var node = inNode
+		node.allOf = try self.CompileIdList(m, "allOf", base, pointer, depth, false)
+		node.anyOf = try self.CompileIdList(m, "anyOf", base, pointer, depth, false)
+		node.oneOf = try self.CompileIdList(m, "oneOf", base, pointer, depth, false)
+		if let .Some(nv) = m.Get("not") {
+			node.notNode = try self.CompileChild(nv, base, pointer + "/not", depth + 1)
+		}
+		if let .Some(iv) = m.Get("if") {
+			node.ifNode = try self.CompileChild(iv, base, pointer + "/if", depth + 1)
+		}
+		if let .Some(tv) = m.Get("then") {
+			node.thenNode = try self.CompileChild(tv, base, pointer + "/then", depth + 1)
+		}
+		if let .Some(ev) = m.Get("else") {
+			node.elseNode = try self.CompileChild(ev, base, pointer + "/else", depth + 1)
+		}
+		.Ok(node)
+	}
+}

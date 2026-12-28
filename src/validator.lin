@@ -41,7 +41,9 @@ fun AppendEscapedToken(sb: StringBuilder, token: String) {
 
 def Eval {
 	fun BuildInstancePath(self) -> String {
-		if self.path.Len() == 0 { return "" }
+		if self.path.Len() == 0 {
+			return ""
+		}
 		let sb = StringBuilder.WithCapacity(self.path.Len() * 12)
 		var i = 0
 		for i < self.path.Len() {
@@ -58,8 +60,12 @@ def Eval {
 	}
 
 	fun AddError(var self, schemaPath: String, keyword: String, message: String) {
-		if self.suppress > 0 { return }
-		if self.halted { return }
+		if self.suppress > 0 {
+			return
+		}
+		if self.halted {
+			return
+		}
 		if self.errors.Len() >= self.limits.maxErrors {
 			self.halted = true
 			return
@@ -75,37 +81,41 @@ def Eval {
 		}
 	}
 
-	fun Probe(var self, nodeId: I32, value: json.JsonValue, depth: I64, refHops: I64) -> Bool {
+	fun Probe(var self, nodeId: I32, value: json.Value, depth: I64, refHops: I64) -> Bool {
 		self.suppress += 1
 		let ok = self.EvalNode(nodeId, value, depth, refHops)
 		self.suppress -= 1
 		ok
 	}
 
-	fun EvalWithKey(var self, nodeId: I32, value: json.JsonValue, key: String, depth: I64) -> Bool {
+	fun EvalWithKey(var self, nodeId: I32, value: json.Value, key: String, depth: I64) -> Bool {
 		self.path.Push(PathSeg{ isIndex: false; index: 0; key: key })
 		let ok = self.EvalNode(nodeId, value, depth, 0)
 		_ = self.path.Pop()
 		ok
 	}
 
-	fun EvalWithIndex(var self, nodeId: I32, value: json.JsonValue, index: I64, depth: I64) -> Bool {
+	fun EvalWithIndex(var self, nodeId: I32, value: json.Value, index: I64, depth: I64) -> Bool {
 		self.path.Push(PathSeg{ isIndex: true; index: index; key: "" })
 		let ok = self.EvalNode(nodeId, value, depth, 0)
 		_ = self.path.Pop()
 		ok
 	}
 
-	fun CheckCombinators(var self, node: SchemaNode, value: json.JsonValue, loc: String, depth: I64) -> Bool {
+	fun CheckCombinators(var self, node: SchemaNode, value: json.Value, loc: String, depth: I64) -> Bool {
 		var valid = true
 		var ai = 0
 		for ai < node.allOf.Len() {
 			let ok = self.EvalNode(node.allOf[ai], value, depth + 1, 0)
 			if !ok {
 				valid = false
-				if self.halted { return false }
+				if self.halted {
+					return false
+				}
 			}
-			if self.limitHit { return false }
+			if self.limitHit {
+				return false
+			}
 			ai += 1
 		}
 		if node.anyOf.Len() > 0 {
@@ -116,13 +126,17 @@ def Eval {
 					passed = true
 					break
 				}
-				if self.limitHit { return false }
+				if self.limitHit {
+					return false
+				}
 				yi += 1
 			}
 			if !passed {
 				self.AddError(loc + "/anyOf", "anyOf", "value does not match any schema in anyOf")
 				valid = false
-				if self.halted { return false }
+				if self.halted {
+					return false
+				}
 			}
 		}
 		if node.oneOf.Len() > 0 {
@@ -131,34 +145,48 @@ def Eval {
 			for oi < node.oneOf.Len() {
 				if self.Probe(node.oneOf[oi], value, depth + 1, 0) {
 					count += 1
-					if count > 1 { break }
+					if count > 1 {
+						break
+					}
 				}
-				if self.limitHit { return false }
+				if self.limitHit {
+					return false
+				}
 				oi += 1
 			}
 			if count != 1 {
 				self.AddError(loc + "/oneOf", "oneOf", "value must match exactly one schema in oneOf")
 				valid = false
-				if self.halted { return false }
+				if self.halted {
+					return false
+				}
 			}
 		}
 		if node.notNode >= 0 {
 			if self.Probe(node.notNode, value, depth + 1, 0) {
 				self.AddError(loc + "/not", "not", "value must not match schema in not")
 				valid = false
-				if self.halted { return false }
+				if self.halted {
+					return false
+				}
 			}
-			if self.limitHit { return false }
+			if self.limitHit {
+				return false
+			}
 		}
 		if node.ifNode >= 0 {
 			let cond = self.Probe(node.ifNode, value, depth + 1, 0)
-			if self.limitHit { return false }
+			if self.limitHit {
+				return false
+			}
 			if cond {
 				if node.thenNode >= 0 {
 					let ok = self.EvalNode(node.thenNode, value, depth + 1, 0)
 					if !ok {
 						valid = false
-						if self.halted { return false }
+						if self.halted {
+							return false
+						}
 					}
 				}
 			} else {
@@ -166,7 +194,9 @@ def Eval {
 					let ok = self.EvalNode(node.elseNode, value, depth + 1, 0)
 					if !ok {
 						valid = false
-						if self.halted { return false }
+						if self.halted {
+							return false
+						}
 					}
 				}
 			}
@@ -174,9 +204,13 @@ def Eval {
 		valid
 	}
 
-	fun EvalNode(var self, nodeId: I32, value: json.JsonValue, depth: I64, refHops: I64) -> Bool {
-		if self.halted { return false }
-		if self.limitHit { return false }
+	fun EvalNode(var self, nodeId: I32, value: json.Value, depth: I64, refHops: I64) -> Bool {
+		if self.halted {
+			return false
+		}
+		if self.limitHit {
+			return false
+		}
 		if depth > self.limits.maxEvalDepth {
 			self.limitHit = true
 			return false
@@ -194,7 +228,9 @@ def Eval {
 				return false
 			}
 			let ok = self.EvalNode(node.refNode, value, depth + 1, refHops + 1)
-			if !ok { return false }
+			if !ok {
+				return false
+			}
 		}
 		if node.alwaysFail {
 			self.AddError(loc, "false", "schema is false")
@@ -208,7 +244,9 @@ def Eval {
 			if !JsonDeepEqual(value, node.constValue) {
 				self.AddError(loc + "/const", "const", "value does not equal const")
 				valid = false
-				if self.halted { return false }
+				if self.halted {
+					return false
+				}
 			}
 		}
 		if node.hasEnum {
@@ -224,60 +262,81 @@ def Eval {
 			if !found {
 				self.AddError(loc + "/enum", "enum", "value is not one of the enum values")
 				valid = false
-				if self.halted { return false }
+				if self.halted {
+					return false
+				}
 			}
 		}
 		match value {
 			.Int(_) => {
 				if !self.CheckNumbers(node, value, loc) {
 					valid = false
-					if self.halted { return false }
+					if self.halted {
+						return false
+					}
 				}
 			}
 			.Float(_) => {
 				if !self.CheckNumbers(node, value, loc) {
 					valid = false
-					if self.halted { return false }
+					if self.halted {
+						return false
+					}
 				}
 			}
 			.Str(s) => {
 				if !self.CheckString(node, s, loc) {
 					valid = false
-					if self.halted { return false }
+					if self.halted {
+						return false
+					}
 				}
 			}
 			.Arr(items) => {
 				if !self.CheckArray(node, items, loc, depth) {
 					valid = false
-					if self.halted { return false }
+					if self.halted {
+						return false
+					}
 				}
 			}
 			.Obj(m) => {
 				if !self.CheckObject(node, m, loc, depth) {
 					valid = false
-					if self.halted { return false }
+					if self.halted {
+						return false
+					}
 				}
 			}
 			_ => {}
 		}
-		if node.allOf.Len() > 0 || node.anyOf.Len() > 0 || node.oneOf.Len() > 0 || node.notNode >= 0 || node.ifNode >= 0 {
+		if node.allOf.Len() > 0 || node.anyOf.Len() > 0 || node.oneOf.Len() > 0 ||
+				node.notNode >= 0 || node.ifNode >= 0 {
 			if !self.CheckCombinators(node, value, loc, depth) {
 				valid = false
-				if self.halted { return false }
+				if self.halted {
+					return false
+				}
 			}
 		}
-		if self.limitHit { return false }
+		if self.limitHit {
+			return false
+		}
 		valid
 	}
 }
 
 /// Validates a parsed JSON value against a compiled schema with default options.
-pub fun Validate(compiled: CompiledSchema, value: json.JsonValue) -> ValidationResult ! SchemaError {
+pub fun Validate(compiled: CompiledSchema, value: json.Value) -> ValidationResult ! SchemaError {
 	ValidateWith(compiled, value, ValidateOptions.Default())
 }
 
 /// Validates a parsed JSON value with explicit options (`failFast`, `assertFormat`, `limits`).
-pub fun ValidateWith(compiled: CompiledSchema, value: json.JsonValue, opts: ValidateOptions) -> ValidationResult ! SchemaError {
+pub fun ValidateWith(
+	compiled: CompiledSchema,
+	value: json.Value,
+	opts: ValidateOptions,
+) -> ValidationResult ! SchemaError {
 	var ev = Eval{
 		nodes: compiled.nodes
 		regexes: compiled.regexes
@@ -307,9 +366,17 @@ pub fun ValidateJson(compiled: CompiledSchema, jsonText: String) -> ValidationRe
 }
 
 /// Parses and validates a strict JSON instance string with explicit options.
-pub fun ValidateJsonWith(compiled: CompiledSchema, jsonText: String, opts: ValidateOptions) -> ValidationResult ! SchemaError {
-	let maxDepth = if opts.limits.maxEvalDepth < 0 { 0 } else { opts.limits.maxEvalDepth }
-	match json.ParseWith(jsonText, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: maxDepth }) {
+pub fun ValidateJsonWith(
+	compiled: CompiledSchema,
+	jsonText: String,
+	opts: ValidateOptions,
+) -> ValidationResult ! SchemaError {
+	let maxDepth = if opts.limits.maxEvalDepth < 0 {
+		0
+	} else {
+		opts.limits.maxEvalDepth
+	}
+	match json.ParseWith(jsonText, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: maxDepth }) {
 		.Ok(v) => ValidateWith(compiled, v, opts)
 		.Err(e) => .Err(MapJsonError(e))
 	}

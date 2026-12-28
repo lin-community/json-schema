@@ -35,7 +35,9 @@ def SchemaError {
 	/// Returns a short human-readable diagnostic including the schema path when present.
 	pub fun ToString(self) -> String {
 		let base = self.kind.ToString() + ": " + self.message
-		if self.path.Len() > 0 { return base + " (at " + self.path + ")" }
+		if self.path.Len() > 0 {
+			return base + " (at " + self.path + ")"
+		}
 		base
 	}
 }
@@ -51,7 +53,11 @@ pub struct ValidationError {
 def ValidationError: ToString {
 	/// Formats the validation error as a compact pointer-oriented diagnostic.
 	pub fun ToString(self) -> String {
-		let inst = if self.instancePath.Len() == 0 { "/" } else { self.instancePath }
+		let inst = if self.instancePath.Len() == 0 {
+			"/"
+		} else {
+			self.instancePath
+		}
 		inst + ": " + self.keyword + " (" + self.message + ") at schema " + self.schemaPath
 	}
 }

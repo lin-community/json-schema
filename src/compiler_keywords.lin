@@ -4,7 +4,12 @@ import std.json
 import regex
 
 def Compiler {
-	fun CompileValueKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], key: String) -> SchemaNode ! SchemaError {
+	fun CompileValueKeywords(
+		var self,
+		inNode: SchemaNode,
+		m: Map[String, json.Value],
+		key: String,
+	) -> SchemaNode ! SchemaError {
 		var node = inNode
 		// type
 		if let .Some(tv) = m.Get("type") {
@@ -91,7 +96,12 @@ def Compiler {
 		.Ok(node)
 	}
 
-	fun CompileNumberKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], key: String) -> SchemaNode ! SchemaError {
+	fun CompileNumberKeywords(
+		var self,
+		inNode: SchemaNode,
+		m: Map[String, json.Value],
+		key: String,
+	) -> SchemaNode ! SchemaError {
 		var node = inNode
 		let minB = try ReadNumberKeyword(m, "minimum", key)
 		if minB.present {
@@ -148,7 +158,12 @@ def Compiler {
 		.Ok(node)
 	}
 
-	fun CompileStringKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], key: String) -> SchemaNode ! SchemaError {
+	fun CompileStringKeywords(
+		var self,
+		inNode: SchemaNode,
+		m: Map[String, json.Value],
+		key: String,
+	) -> SchemaNode ! SchemaError {
 		var node = inNode
 		let minLenB = try ReadNonNegIntKeyword(m, "minLength", key)
 		if minLenB.present {
@@ -203,7 +218,15 @@ def Compiler {
 		.Ok(node)
 	}
 
-	fun CompileArrayKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], base: String, pointer: String, depth: I64, key: String) -> SchemaNode ! SchemaError {
+	fun CompileArrayKeywords(
+		var self,
+		inNode: SchemaNode,
+		m: Map[String, json.Value],
+		base: String,
+		pointer: String,
+		depth: I64,
+		key: String,
+	) -> SchemaNode ! SchemaError {
 		var node = inNode
 		node.prefixItems = try self.CompileIdList(m, "prefixItems", base, pointer, depth, true)
 		if let .Some(iv) = m.Get("items") {
@@ -246,7 +269,15 @@ def Compiler {
 		.Ok(node)
 	}
 
-	fun CompileObjectKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], base: String, pointer: String, depth: I64, key: String) -> SchemaNode ! SchemaError {
+	fun CompileObjectKeywords(
+		var self,
+		inNode: SchemaNode,
+		m: Map[String, json.Value],
+		base: String,
+		pointer: String,
+		depth: I64,
+		key: String,
+	) -> SchemaNode ! SchemaError {
 		var node = inNode
 		if let .Some(pv) = m.Get("properties") {
 			match pv {
@@ -258,7 +289,7 @@ def Compiler {
 						let k = ks[ki]
 						let childVal = match props.Get(k) {
 							.Some(x) => x
-							.None => json.JsonValue.Null
+							.None => json.Value.Null
 						}
 						let childPtr = AppendSeg(AppendSeg(pointer, "properties"), k)
 						let childId = try self.CompileChild(childVal, base, childPtr, depth + 1)
@@ -292,7 +323,7 @@ def Compiler {
 						}
 						let childVal = match pprops.Get(pat) {
 							.Some(x) => x
-							.None => json.JsonValue.Null
+							.None => json.Value.Null
 						}
 						let childPtr = AppendSeg(AppendSeg(pointer, "patternProperties"), pat)
 						let childId = try self.CompileChild(childVal, base, childPtr, depth + 1)
@@ -374,9 +405,9 @@ def Compiler {
 						let k = ks[ki]
 						let dv = match deps.Get(k) {
 							.Some(x) => x
-							.None => json.JsonValue.Null
+							.None => json.Value.Null
 						}
-						var names: List[String] = []
+						let names: List[String] = []
 						match dv {
 							.Arr(items) => {
 								var ii = 0
@@ -426,7 +457,7 @@ def Compiler {
 						let k = ks[ki]
 						let sv = match deps.Get(k) {
 							.Some(x) => x
-							.None => json.JsonValue.Null
+							.None => json.Value.Null
 						}
 						let childPtr = AppendSeg(AppendSeg(pointer, "dependentSchemas"), k)
 						let childId = try self.CompileChild(sv, base, childPtr, depth + 1)
@@ -446,7 +477,14 @@ def Compiler {
 		.Ok(node)
 	}
 
-	fun CompileCombinatorKeywords(var self, inNode: SchemaNode, m: Map[String, json.JsonValue], base: String, pointer: String, depth: I64) -> SchemaNode ! SchemaError {
+	fun CompileCombinatorKeywords(
+		var self,
+		inNode: SchemaNode,
+		m: Map[String, json.Value],
+		base: String,
+		pointer: String,
+		depth: I64,
+	) -> SchemaNode ! SchemaError {
 		var node = inNode
 		node.allOf = try self.CompileIdList(m, "allOf", base, pointer, depth, false)
 		node.anyOf = try self.CompileIdList(m, "anyOf", base, pointer, depth, false)

@@ -5,22 +5,22 @@ import std.strings
 import std.testing
 import std.time
 
-const USER_SCHEMA: String = "{\"type\":\"array\",\"maxItems\":20000,\"items\":{\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\",\"address\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":40},\"email\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}$\"},\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},\"age\":{\"type\":\"integer\",\"minimum\":18,\"maximum\":120},\"address\":{\"type\":\"object\",\"required\":[\"city\",\"zip\"],\"properties\":{\"city\":{\"type\":\"string\",\"minLength\":2},\"zip\":{\"type\":\"string\",\"minLength\":5,\"maxLength\":5}},\"additionalProperties\":false}},\"additionalProperties\":false}}"
+const USER_SCHEMA: String = #"{"type":"array","maxItems":20000,"items":{"type":"object","required":["id","name","email","role","age","address"],"properties":{"id":{"type":"integer","minimum":1,"maximum":1000000},"name":{"type":"string","minLength":2,"maxLength":40},"email":{"type":"string","pattern":"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$"},"role":{"enum":["admin","user","guest"]},"age":{"type":"integer","minimum":18,"maximum":120},"address":{"type":"object","required":["city","zip"],"properties":{"city":{"type":"string","minLength":2},"zip":{"type":"string","minLength":5,"maxLength":5}},"additionalProperties":false}},"additionalProperties":false}}"#
 
 // WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-062
-const RACE_SCHEMA: String = "{\"type\":\"array\",\"maxItems\":20000,\"items\":{\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\",\"address\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":40},\"email\":{\"type\":\"string\",\"minLength\":15,\"maxLength\":120},\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},\"age\":{\"type\":\"integer\",\"minimum\":18,\"maximum\":120},\"address\":{\"type\":\"object\",\"required\":[\"city\",\"zip\"],\"properties\":{\"city\":{\"type\":\"string\",\"minLength\":2},\"zip\":{\"type\":\"string\",\"minLength\":5,\"maxLength\":5}},\"additionalProperties\":false}},\"additionalProperties\":false}}"
+const RACE_SCHEMA: String = #"{"type":"array","maxItems":20000,"items":{"type":"object","required":["id","name","email","role","age","address"],"properties":{"id":{"type":"integer","minimum":1,"maximum":1000000},"name":{"type":"string","minLength":2,"maxLength":40},"email":{"type":"string","minLength":15,"maxLength":120},"role":{"enum":["admin","user","guest"]},"age":{"type":"integer","minimum":18,"maximum":120},"address":{"type":"object","required":["city","zip"],"properties":{"city":{"type":"string","minLength":2},"zip":{"type":"string","minLength":5,"maxLength":5}},"additionalProperties":false}},"additionalProperties":false}}"#
 
-const SIMPLE_ARRAY_SCHEMA: String = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"id\",\"name\",\"email\",\"role\",\"age\"],\"properties\":{\"id\":{\"type\":\"integer\",\"minimum\":1},\"name\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":40},\"email\":{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}$\"},\"role\":{\"enum\":[\"admin\",\"user\",\"guest\"]},\"age\":{\"type\":\"integer\",\"minimum\":18,\"maximum\":120}},\"additionalProperties\":false}}"
+const SIMPLE_ARRAY_SCHEMA: String = #"{"type":"array","items":{"type":"object","required":["id","name","email","role","age"],"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string","minLength":2,"maxLength":40},"email":{"type":"string","pattern":"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$"},"role":{"enum":["admin","user","guest"]},"age":{"type":"integer","minimum":18,"maximum":120}},"additionalProperties":false}}"#
 
 fun AppendValidUserJson(sb: StringBuilder, i: I64) {
-	sb.Append("{\"id\":")
+	sb.Append(#"{"id":"#)
 	sb.AppendI64(i + 1)
-	sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+	sb.Append(#","name":"Lin User","email":"user"#)
 	sb.AppendI64(i)
-	sb.Append("@example.com\",\"role\":\"user\",\"age\":")
+	sb.Append(#"@example.com","role":"user","age":"#)
 	let age = 18 + i % 50
 	sb.AppendI64(age)
-	sb.Append(",\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+	sb.Append(#","address":{"city":"LinCity","zip":"12345"}}"#)
 }
 
 fun BuildUsersArrayJson(count: I64, invalidEvery: I64, invalidCount: I64) -> String {
@@ -42,37 +42,37 @@ fun BuildUsersArrayJson(count: I64, invalidEvery: I64, invalidCount: I64) -> Str
 			AppendValidUserJson(sb, i)
 		} else if invalidKind == 0 {
 			// bad email at /i/email
-			sb.Append("{\"id\":")
+			sb.Append(#"{"id":"#)
 			sb.AppendI64(i + 1)
-			sb.Append(",\"name\":\"Lin User\",\"email\":\"bad-email\",\"role\":\"user\",\"age\":30,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+			sb.Append(#","name":"Lin User","email":"bad-email","role":"user","age":30,"address":{"city":"LinCity","zip":"12345"}}"#)
 		} else if invalidKind == 1 {
 			// bad enum role at /i/role
-			sb.Append("{\"id\":")
+			sb.Append(#"{"id":"#)
 			sb.AppendI64(i + 1)
-			sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+			sb.Append(#","name":"Lin User","email":"user"#)
 			sb.AppendI64(i)
-			sb.Append("@example.com\",\"role\":\"superuser\",\"age\":30,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+			sb.Append(#"@example.com","role":"superuser","age":30,"address":{"city":"LinCity","zip":"12345"}}"#)
 		} else if invalidKind == 2 {
 			// age under minimum at /i/age
-			sb.Append("{\"id\":")
+			sb.Append(#"{"id":"#)
 			sb.AppendI64(i + 1)
-			sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+			sb.Append(#","name":"Lin User","email":"user"#)
 			sb.AppendI64(i)
-			sb.Append("@example.com\",\"role\":\"guest\",\"age\":17,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+			sb.Append(#"@example.com","role":"guest","age":17,"address":{"city":"LinCity","zip":"12345"}}"#)
 		} else if invalidKind == 3 {
 			// too-short city at /i/address/city
-			sb.Append("{\"id\":")
+			sb.Append(#"{"id":"#)
 			sb.AppendI64(i + 1)
-			sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+			sb.Append(#","name":"Lin User","email":"user"#)
 			sb.AppendI64(i)
-			sb.Append("@example.com\",\"role\":\"admin\",\"age\":44,\"address\":{\"city\":\"A\",\"zip\":\"12345\"}}")
+			sb.Append(#"@example.com","role":"admin","age":44,"address":{"city":"A","zip":"12345"}}"#)
 		} else {
 			// too-short name at /i/name
-			sb.Append("{\"id\":")
+			sb.Append(#"{"id":"#)
 			sb.AppendI64(i + 1)
-			sb.Append(",\"name\":\"A\",\"email\":\"user")
+			sb.Append(#","name":"A","email":"user"#)
 			sb.AppendI64(i)
-			sb.Append("@example.com\",\"role\":\"admin\",\"age\":44,\"address\":{\"city\":\"LinCity\",\"zip\":\"12345\"}}")
+			sb.Append(#"@example.com","role":"admin","age":44,"address":{"city":"LinCity","zip":"12345"}}"#)
 		}
 		i += 1
 	}
@@ -88,11 +88,11 @@ fun BuildSimpleRecordsJson(count: I64) -> String {
 		if i > 0 {
 			sb.Append(",")
 		}
-		sb.Append("{\"id\":")
+		sb.Append(#"{"id":"#)
 		sb.AppendI64(i + 1)
-		sb.Append(",\"name\":\"Lin User\",\"email\":\"user")
+		sb.Append(#","name":"Lin User","email":"user"#)
 		sb.AppendI64(i)
-		sb.Append("@example.com\",\"role\":\"user\",\"age\":")
+		sb.Append(#"@example.com","role":"user","age":"#)
 		sb.AppendI64(18 + i % 50)
 		sb.Append("}")
 		i += 1
@@ -110,8 +110,8 @@ fun TestStressValidate10kUserRecords(t: ^testing.Test) {
 	t.Assert(!result.valid, "10k records with 50 invalid must be invalid")
 	t.Equal(result.errors.Len(), 50, "must capture exactly 50 invalid records")
 
-	var counts: Map[String, I64] = [:]
-	var expected: List[String] = []
+	let counts: Map[String, I64] = [:]
+	let expected: List[String] = []
 	let kinds: List[String] = ["email", "role", "age", "address/city", "name"]
 	var k = 0
 	for k < 50 {
@@ -135,7 +135,7 @@ fun TestStressValidate10kUserRecords(t: ^testing.Test) {
 		k += 1
 	}
 	// Ensure no unexpected extra paths were recorded.
-	var mapCount = counts.Len()
+	let mapCount = counts.Len()
 	t.Equal(mapCount, 50, "unexpected extra error paths recorded")
 }
 
@@ -165,7 +165,8 @@ fun TestScalingLinearArrayValidation(t: ^testing.Test) {
 	t.Assert(d1 > 0, "1k validation duration must be measurable")
 	t.Assert(d1 >= 50000, "1k validation unexpectedly tiny; scaling check would be noisy: " + d1.ToString())
 	let ratio = d2 / d1
-	t.Assert(ratio <= 20, "validation scaling must be linear (<=20x), got ratio=" + ratio.ToString() + " d1=" + d1.ToString() + " d2=" + d2.ToString())
+	t.Assert(ratio <= 20, "validation scaling must be linear (<=20x), got ratio=" + ratio.ToString() + " d1=" +
+		d1.ToString() + " d2=" + d2.ToString())
 }
 
 @Test
@@ -177,7 +178,7 @@ fun TestConcurrentSharedCompiledSchemaRace(t: ^testing.Test) {
 	let invalidVal = t.AssertOk(json.Parse(invalidJson))
 	let opts = ValidateOptions{ failFast: false }
 
-	var tasks: List[Task[Bool]] = []
+	let tasks: List[Task[Bool]] = []
 	var c = 0
 	for c < 8 {
 		tasks.Push(spawn {

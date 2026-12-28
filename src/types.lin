@@ -35,9 +35,9 @@ pub struct SchemaNode {
 	pub typeRestricted: Bool = false
 	pub typeMask: U32 = 0u32
 	pub hasConst: Bool = false
-	pub constValue: json.JsonValue = json.JsonValue.Null
+	pub constValue: json.Value = json.Value.Null
 	pub hasEnum: Bool = false
-	pub enumValues: List[json.JsonValue] = []
+	pub enumValues: List[json.Value] = []
 	pub hasMinimum: Bool = false
 	pub minimumIsInt: Bool = false
 	pub minimumInt: I64 = 0
@@ -99,7 +99,7 @@ pub struct CompiledSchema {
 
 /// Explicit local registry for non-local `$ref` targets. No network or HTTP fetching is ever performed.
 pub struct SchemaRegistry {
-	pub schemas: Map[String, json.JsonValue] = [:]
+	pub schemas: Map[String, json.Value] = [:]
 }
 
 def SchemaRegistry {
@@ -109,7 +109,7 @@ def SchemaRegistry {
 	}
 
 	/// Registers a parsed JSON schema value under an absolute URI key.
-	pub fun Add(var self, uri: String, schema: json.JsonValue) {
+	pub fun Add(var self, uri: String, schema: json.Value) {
 		self.schemas.Set(uri, schema)
 	}
 
@@ -121,7 +121,7 @@ def SchemaRegistry {
 	}
 
 	/// Looks up a registered schema by exact URI key.
-	pub fun Get(self, uri: String) -> ?json.JsonValue {
+	pub fun Get(self, uri: String) -> ?json.Value {
 		self.schemas.Get(uri)
 	}
 
@@ -154,7 +154,9 @@ fun MapJsonError(e: json.JsonError) -> SchemaError {
 fun FindByte(s: String, target: U8) -> I64 {
 	var i = 0
 	for i < s.Len() {
-		if s.ByteAt(i) == target { return i }
+		if s.ByteAt(i) == target {
+			return i
+		}
 		i += 1
 	}
 	-1
@@ -163,7 +165,9 @@ fun FindByte(s: String, target: U8) -> I64 {
 fun ChainHas(chain: List[String], key: String) -> Bool {
 	var i = 0
 	for i < chain.Len() {
-		if chain[i] == key { return true }
+		if chain[i] == key {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -174,17 +178,31 @@ fun AppendSeg(pointer: String, token: String) -> String {
 }
 
 fun TypeBitFromName(name: String) -> U32 {
-	if name == "null" { return 1u32 }
-	if name == "boolean" { return 2u32 }
-	if name == "object" { return 4u32 }
-	if name == "array" { return 8u32 }
-	if name == "number" { return 16u32 }
-	if name == "integer" { return 32u32 }
-	if name == "string" { return 64u32 }
+	if name == "null" {
+		return 1u32
+	}
+	if name == "boolean" {
+		return 2u32
+	}
+	if name == "object" {
+		return 4u32
+	}
+	if name == "array" {
+		return 8u32
+	}
+	if name == "number" {
+		return 16u32
+	}
+	if name == "integer" {
+		return 32u32
+	}
+	if name == "string" {
+		return 64u32
+	}
 	0u32
 }
 
-fun ReadNumberKeyword(m: Map[String, json.JsonValue], key: String, loc: String) -> NumBound ! SchemaError {
+fun ReadNumberKeyword(m: Map[String, json.Value], key: String, loc: String) -> NumBound ! SchemaError {
 	match m.Get(key) {
 		.None => .Ok(NumBound{})
 		.Some(v) => {
@@ -211,7 +229,7 @@ fun ReadNumberKeyword(m: Map[String, json.JsonValue], key: String, loc: String) 
 	}
 }
 
-fun ReadNonNegIntKeyword(m: Map[String, json.JsonValue], key: String, loc: String) -> IntBound ! SchemaError {
+fun ReadNonNegIntKeyword(m: Map[String, json.Value], key: String, loc: String) -> IntBound ! SchemaError {
 	match m.Get(key) {
 		.None => .Ok(IntBound{})
 		.Some(v) => {
@@ -258,5 +276,5 @@ struct RefTarget {
 	key: String
 	base: String
 	pointer: String
-	value: json.JsonValue
+	value: json.Value
 }

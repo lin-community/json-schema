@@ -1,12 +1,11 @@
 //! Flat-Arena JSON Schema Draft 2020-12 compiler.
 
-import core.math
 import std.json
 import regex
 
 /// A property name mapped to its compiled subschema node index.
 struct Compiler {
-	docs: Map[String, json.JsonValue]
+	docs: Map[String, json.Value]
 	nodeMap: Map[String, I32]
 	nodes: List[SchemaNode]
 	regexes: List[regex.Regex]
@@ -29,7 +28,11 @@ def Compiler {
 				basePart = refStr
 			}
 		}
-		let base = if basePart == "" { currentBase } else { basePart }
+		let base = if basePart == "" {
+			currentBase
+		} else {
+			basePart
+		}
 		if !self.docs.Has(base) {
 			return .Err(SchemaError{
 				kind: .UnresolvedRef
@@ -49,7 +52,7 @@ def Compiler {
 		let canonical = FormatPointer(tokens)
 		let root = match self.docs.Get(base) {
 			.Some(r) => r
-			.None => json.JsonValue.Null
+			.None => json.Value.Null
 		}
 		let targetVal = match ResolvePointer(root, canonical) {
 			.Ok(v) => v
@@ -65,12 +68,20 @@ def Compiler {
 		})
 	}
 
-	fun CompileChild(var self, value: json.JsonValue, base: String, pointer: String, depth: I64) -> I32 ! SchemaError {
+	fun CompileChild(var self, value: json.Value, base: String, pointer: String, depth: I64) -> I32 ! SchemaError {
 		let chain: List[String] = []
 		self.CompileAt(value, base, pointer, depth, chain)
 	}
 
-	fun CompileIdList(var self, m: Map[String, json.JsonValue], keyword: String, base: String, pointer: String, depth: I64, allowEmpty: Bool) -> List[I32] ! SchemaError {
+	fun CompileIdList(
+		var self,
+		m: Map[String, json.Value],
+		keyword: String,
+		base: String,
+		pointer: String,
+		depth: I64,
+		allowEmpty: Bool,
+	) -> List[I32] ! SchemaError {
 		match m.Get(keyword) {
 			.None => .Ok([])
 			.Some(v) => {
@@ -83,7 +94,7 @@ def Compiler {
 								path: pointer + "/" + keyword
 							})
 						}
-						var out: List[I32] = []
+						let out: List[I32] = []
 						var idx = 0
 						for idx < items.Len() {
 							let childPtr = AppendSeg(pointer + "/" + keyword, idx.ToString())
@@ -103,7 +114,14 @@ def Compiler {
 		}
 	}
 
-	fun CompileAt(var self, value: json.JsonValue, base: String, pointer: String, depth: I64, refChain: List[String]) -> I32 ! SchemaError {
+	fun CompileAt(
+		var self,
+		value: json.Value,
+		base: String,
+		pointer: String,
+		depth: I64,
+		refChain: List[String],
+	) -> I32 ! SchemaError {
 		if depth > self.limits.maxEvalDepth {
 			return .Err(SchemaError{
 				kind: .LimitExceeded
@@ -161,7 +179,7 @@ def Compiler {
 							path: key
 						})
 					}
-					var nextChain: List[String] = []
+					let nextChain: List[String] = []
 					nextChain.AppendAll(refChain)
 					nextChain.Push(key)
 					let targetId = try self.CompileAt(target.value, target.base, target.pointer, depth + 1, nextChain)
@@ -197,7 +215,14 @@ def Compiler {
 		}
 	}
 
-	fun CompileSchemaGroup(var self, group: json.JsonValue, groupName: String, base: String, pointer: String, depth: I64) -> Bool ! SchemaError {
+	fun CompileSchemaGroup(
+		var self,
+		group: json.Value,
+		groupName: String,
+		base: String,
+		pointer: String,
+		depth: I64,
+	) -> Bool ! SchemaError {
 		match group {
 			.Obj(defs) => {
 				let ks = defs.Keys()
@@ -207,7 +232,7 @@ def Compiler {
 					let k = ks[ki]
 					let childVal = match defs.Get(k) {
 						.Some(x) => x
-						.None => json.JsonValue.Null
+						.None => json.Value.Null
 					}
 					let childPtr = AppendSeg(AppendSeg(pointer, groupName), k)
 					let tmp = try self.CompileChild(childVal, base, childPtr, depth + 1)
@@ -225,8 +250,12 @@ def Compiler {
 	}
 }
 
-fun CompileValueInternal(schema: json.JsonValue, registry: SchemaRegistry, limits: SchemaLimits) -> CompiledSchema ! SchemaError {
-	var docs: Map[String, json.JsonValue] = [:]
+fun CompileValueInternal(
+	schema: json.Value,
+	registry: SchemaRegistry,
+	limits: SchemaLimits,
+) -> CompiledSchema ! SchemaError {
+	let docs: Map[String, json.Value] = [:]
 	docs.Set("", schema)
 	let regKeys = registry.schemas.Keys()
 	var ri = 0
@@ -259,11 +288,11 @@ fun CompileValueInternal(schema: json.JsonValue, registry: SchemaRegistry, limit
 	})
 }
 
-fun ParseJsonStrict(schemaJson: String, limits: SchemaLimits) -> json.JsonValue ! SchemaError {
+fun ParseJsonStrict(schemaJson: String, limits: SchemaLimits) -> json.Value ! SchemaError {
 	if schemaJson.Len() > limits.maxSchemaBytes {
 		return .Err(SchemaError{ kind: .LimitExceeded; message: "schema JSON exceeds maxSchemaBytes" })
 	}
-	match json.ParseWith(schemaJson, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: limits.maxEvalDepth }) {
+	match json.ParseWith(schemaJson, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: limits.maxEvalDepth }) {
 		.Ok(v) => .Ok(v)
 		.Err(e) => .Err(MapJsonError(e))
 	}
@@ -282,12 +311,12 @@ pub fun CompileWithLimits(schemaJson: String, limits: SchemaLimits) -> CompiledS
 }
 
 /// Compiles an already-parsed JSON schema value using default limits.
-pub fun CompileValue(schema: json.JsonValue) -> CompiledSchema ! SchemaError {
+pub fun CompileValue(schema: json.Value) -> CompiledSchema ! SchemaError {
 	CompileValueWithLimits(schema, SchemaLimits.Default())
 }
 
 /// Compiles an already-parsed JSON schema value with custom resource limits.
-pub fun CompileValueWithLimits(schema: json.JsonValue, limits: SchemaLimits) -> CompiledSchema ! SchemaError {
+pub fun CompileValueWithLimits(schema: json.Value, limits: SchemaLimits) -> CompiledSchema ! SchemaError {
 	let reg = SchemaRegistry.New()
 	CompileValueInternal(schema, reg, limits)
 }
@@ -298,12 +327,16 @@ pub fun CompileWithRegistry(schemaJson: String, registry: SchemaRegistry) -> Com
 }
 
 /// Compiles a JSON schema document string with an explicit registry and custom limits.
-pub fun CompileWithRegistryAndLimits(schemaJson: String, registry: SchemaRegistry, limits: SchemaLimits) -> CompiledSchema ! SchemaError {
+pub fun CompileWithRegistryAndLimits(
+	schemaJson: String,
+	registry: SchemaRegistry,
+	limits: SchemaLimits,
+) -> CompiledSchema ! SchemaError {
 	let value = try ParseJsonStrict(schemaJson, limits)
 	CompileValueInternal(value, registry, limits)
 }
 
 /// Compiles an already-parsed schema value with an explicit registry.
-pub fun CompileValueWithRegistry(schema: json.JsonValue, registry: SchemaRegistry) -> CompiledSchema ! SchemaError {
+pub fun CompileValueWithRegistry(schema: json.Value, registry: SchemaRegistry) -> CompiledSchema ! SchemaError {
 	CompileValueInternal(schema, registry, SchemaLimits.Default())
 }

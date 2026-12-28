@@ -93,6 +93,7 @@ pub struct SchemaNode {
 pub struct CompiledSchema {
 	pub nodes: List[SchemaNode] = []
 	pub regexes: List[regex.Regex] = []
+	fastRegexes: List[?FastRegex] = []
 	pub root: I32 = 0
 	pub limits: SchemaLimits = SchemaLimits{}
 }
@@ -151,6 +152,7 @@ fun MapJsonError(e: json.JsonError) -> SchemaError {
 	SchemaError{ kind: kind; message: e.ToString() }
 }
 
+@NoGC
 fun FindByte(s: String, target: U8) -> I64 {
 	var i = 0
 	for i < s.Len() {

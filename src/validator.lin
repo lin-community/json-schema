@@ -13,6 +13,7 @@ struct PathSeg {
 struct Eval {
 	nodes: List[SchemaNode]
 	regexes: List[regex.Regex]
+	fastRegexes: List[?FastRegex]
 	limits: SchemaLimits
 	failFast: Bool
 	assertFormat: Bool
@@ -340,6 +341,7 @@ pub fun ValidateWith(
 	var ev = Eval{
 		nodes: compiled.nodes
 		regexes: compiled.regexes
+		fastRegexes: compiled.fastRegexes
 		limits: opts.limits
 		failFast: opts.failFast
 		assertFormat: opts.assertFormat
@@ -347,7 +349,7 @@ pub fun ValidateWith(
 		halted: false
 		limitHit: false
 		suppress: 0
-		path: []
+		path: List[PathSeg].WithCapacity(16)
 	}
 	let ok = ev.EvalNode(compiled.root, value, 0, 0)
 	if ev.limitHit {

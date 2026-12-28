@@ -195,6 +195,7 @@ def Compiler {
 				.Ok(re) => {
 					let ridx = self.regexes.Len() as I32
 					self.regexes.Push(re)
+					self.fastRegexes.Push(TryCompileFastRegex(pat))
 					node.patternIdx = ridx
 				}
 				.Err(e) => {
@@ -331,6 +332,7 @@ def Compiler {
 							.Ok(re) => {
 								let ridx = self.regexes.Len() as I32
 								self.regexes.Push(re)
+								self.fastRegexes.Push(TryCompileFastRegex(pat))
 								node.patternProps.Push(PatternProp{ pattern: pat; regexIdx: ridx; node: childId })
 							}
 							.Err(e) => {

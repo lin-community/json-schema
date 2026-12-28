@@ -3,6 +3,7 @@
 import core.math
 import std.json
 
+@NoGC
 fun ValueMatchesType(mask: U32, value: json.Value) -> Bool {
 	match value {
 		.Null => (mask & 1u32) != 0u32
@@ -24,6 +25,7 @@ fun ValueMatchesType(mask: U32, value: json.Value) -> Bool {
 }
 
 /// Compares I64 `i` against F64 `f`, returning -1, 0, or 1.
+@NoGC
 fun CmpIntF64(i: I64, f: F64) -> I64 {
 	let limit = 9223372036854775808.0
 	if f >= limit {
@@ -59,6 +61,7 @@ fun CmpIntF64(i: I64, f: F64) -> I64 {
 	0
 }
 
+@NoGC
 fun CmpNumberToBound(isInt: Bool, iv: I64, fv: F64, boundIsInt: Bool, boundInt: I64, boundF: F64) -> I64 {
 	if isInt && boundIsInt {
 		if iv < boundInt {
@@ -84,6 +87,7 @@ fun CmpNumberToBound(isInt: Bool, iv: I64, fv: F64, boundIsInt: Bool, boundInt: 
 	0
 }
 
+@NoGC
 fun IsMultipleOfValue(isInt: Bool, iv: I64, fv: F64, node: SchemaNode) -> Bool {
 	if node.multipleOfIsInt {
 		if isInt {
@@ -135,6 +139,7 @@ fun IsMultipleOfValue(isInt: Bool, iv: I64, fv: F64, node: SchemaNode) -> Bool {
 	math.Abs(q - nearest) <= 1e-12 * math.Abs(q)
 }
 
+@NoGC
 fun CountCodePoints(s: String) -> I64 {
 	let bytes = s.Bytes()
 	var count: I64 = 0
@@ -308,7 +313,18 @@ def Eval {
 		if node.patternIdx >= 0 {
 			let idx = node.patternIdx as I64
 			var matched = false
-			if idx >= 0 && idx < self.regexes.Len() {
+			if idx >= 0 && idx < self.fastRegexes.Len() {
+				match self.fastRegexes[idx] {
+					.Some(fr) => {
+						matched = fr.IsMatch(s)
+					}
+					.None => {
+						if idx < self.regexes.Len() {
+							matched = self.regexes[idx].IsMatch(s)
+						}
+					}
+				}
+			} else if idx >= 0 && idx < self.regexes.Len() {
 				matched = self.regexes[idx].IsMatch(s)
 			}
 			if !matched {
@@ -553,7 +569,18 @@ def Eval {
 					let pp = node.patternProps[ppi]
 					let ridx = pp.regexIdx as I64
 					var regexMatched = false
-					if ridx >= 0 && ridx < self.regexes.Len() {
+					if ridx >= 0 && ridx < self.fastRegexes.Len() {
+						match self.fastRegexes[ridx] {
+							.Some(fr) => {
+								regexMatched = fr.IsMatch(key)
+							}
+							.None => {
+								if ridx < self.regexes.Len() {
+									regexMatched = self.regexes[ridx].IsMatch(key)
+								}
+							}
+						}
+					} else if ridx >= 0 && ridx < self.regexes.Len() {
 						regexMatched = self.regexes[ridx].IsMatch(key)
 					}
 					if regexMatched {

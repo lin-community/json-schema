@@ -3,6 +3,7 @@
 import core.math
 import std.json
 import std.testing
+import regex
 
 fun DiffNext(state: ^I64) -> I64 {
 	*state = (*state * 1103515245 + 12345) % 2147483648
@@ -384,6 +385,72 @@ fun DiffBuildCase(state: ^I64, kind: I64) -> struct(json.Value, json.Value) {
 		i += 1
 	}
 	.(json.Value.Obj(sm), json.Value.Arr(arr))
+}
+
+@Test
+fun TestDiffFastRegexVsRegex(t: ^testing.Test) {
+	let patterns: List[String] = [
+		"^[0-9]{5}$",
+		"^[A-Za-z][A-Za-z ]*$",
+		"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$",
+		"^[a-z0-9-]+$",
+		"^[A-Z0-9-]{4,24}$",
+		#"^\d{4}-\d{2}-\d{2}$"#,
+		"^a?b?c*$",
+		"^[a-z]*[a-z]{2}$",
+		"^foo\\$bar$",
+		"^a{0,3}b{1,2}$",
+	]
+	let inputs: List[String] = [
+		"", "0", "1234", "12345", "123456", "1234a", "A", "Lin User", " Lin", "Lin\n", "\nLin",
+		"user@example.com", "user.name+1@sub.example.co.uk", "user@example.", "user@example.c",
+		"bad email@a.com", "a", "ab", "abc", "abccc", "bc", "foo$bar", "aaaa", "aaab", "bbbb", "bb",
+		"2026-12-28", "2026-12-2", "café", "x".Repeat(7), "x".Repeat(8), "x".Repeat(15),
+		"x".Repeat(16), "x".Repeat(17), "AB-12", "AB-12345678901234567890123",
+	]
+	for pat in patterns {
+		let re = match regex.Compile(pat) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail("regex compile failed for " + pat + ": " + e.ToString())
+				continue
+			}
+		}
+		let fr = match TryCompileFastRegex(pat) {
+			.Some(f) => f
+			.None => {
+				t.Fail("expected FastRegex compilation for " + pat)
+				continue
+			}
+		}
+		for s in inputs {
+			let want = re.IsMatch(s)
+			let got = fr.IsMatch(s)
+			t.Assert(
+				got == want,
+				"FastRegex mismatch for pat=" + pat + " input=" + s + " got=" + got.ToString() +
+					" want=" + want.ToString(),
+			)
+		}
+	}
+	// Unsupported patterns must cleanly return None and fall back to regex.Regex.
+	let unsupported: List[String] = [
+		"abc",
+		"^a|b$",
+		"^(abc)$",
+		"^[^0-9]+$",
+		"^a.*?$",
+		"^a.*$",
+		"^foo\\$",
+		"^a{65}$",
+		"^a{0}$",
+	]
+	for pat in unsupported {
+		match TryCompileFastRegex(pat) {
+			.None => {}
+			.Some(_) => t.Fail("expected None fallback for unsupported pattern: " + pat)
+		}
+	}
 }
 
 @Test

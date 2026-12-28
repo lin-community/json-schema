@@ -38,18 +38,22 @@ pub fun ParseFormatKind(name: String) -> FormatKind {
 	.Unknown
 }
 
+@NoGC
 fun IsAsciiAlpha(b: U8) -> Bool {
 	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
 }
 
+@NoGC
 fun IsAsciiDigit(b: U8) -> Bool {
 	b >= b'0' && b <= b'9'
 }
 
+@NoGC
 fun IsHexDigit(b: U8) -> Bool {
 	IsAsciiDigit(b) || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
 }
 
+@NoGC
 fun DigitsValue(s: String, start: I64, count: I64) -> I64 {
 	if start < 0 || count <= 0 || start + count > s.Len() {
 		return -1
@@ -67,6 +71,7 @@ fun DigitsValue(s: String, start: I64, count: I64) -> I64 {
 	acc
 }
 
+@NoGC
 fun DaysInMonth(year: I64, month: I64) -> I64 {
 	if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
 		return 31
@@ -82,6 +87,7 @@ fun DaysInMonth(year: I64, month: I64) -> I64 {
 }
 
 /// Validates an RFC 3339 full-date (`YYYY-MM-DD`).
+@NoGC
 pub fun IsValidDate(s: String) -> Bool {
 	if s.Len() != 10 {
 		return false
@@ -152,6 +158,7 @@ pub fun IsValidDateTime(s: String) -> Bool {
 }
 
 /// Validates an RFC 4122/9562 canonical UUID string (case-insensitive hex).
+@NoGC
 pub fun IsValidUuid(s: String) -> Bool {
 	if s.Len() != 36 {
 		return false
@@ -172,6 +179,7 @@ pub fun IsValidUuid(s: String) -> Bool {
 }
 
 /// Validates a strict dotted-quad IPv4 address (no leading zeros, octets 0..255).
+@NoGC
 pub fun IsValidIpv4(s: String) -> Bool {
 	var parts = 0
 	var i = 0
@@ -329,6 +337,7 @@ pub fun IsValidIpv6(s: String) -> Bool {
 	leftCount + rightCount < 8
 }
 
+@NoGC
 fun IsEmailLocalChar(b: U8) -> Bool {
 	if IsAsciiAlpha(b) || IsAsciiDigit(b) {
 		return true
@@ -416,6 +425,7 @@ pub fun IsValidEmail(s: String) -> Bool {
 	labels >= 2
 }
 
+@NoGC
 fun IsUriChar(b: U8) -> Bool {
 	if IsAsciiAlpha(b) || IsAsciiDigit(b) {
 		return true

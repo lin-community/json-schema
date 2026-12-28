@@ -1,0 +1,462 @@
+//! Zero-allocation `@NoGC` linear-time anchored ASCII character-class matcher.
+//!
+//! Compiles any anchored full-match sequence pattern (`^atom+$` with ASCII literals,
+//! `[a-z0-9...]` positive classes, `\d`, and quantifiers `?`/`*`/`+`/`{n}`/`{n,}`/`{n,m}`)
+//! into a flat sequence of up to 63 single-byte transitions with optional self-loops and
+//! epsilon skips. Patterns outside this subset return `.None` and fall back to `regex.Regex`.
+//!
+//! Matching uses exact NFA bitset simulation (`state: U64`) — zero backtracking, zero heap
+//! allocation, guaranteed `O(len(input) * num_states)` worst-case time (ReDoS-proof).
+
+const FAST_REGEX_MAX_STATES: I64 = 62
+
+/// One ASCII byte class stored as a 128-bit bitmap (`0..63` in `lo`, `64..127` in `hi`).
+struct AsciiSet {
+	lo: U64 = 0u64
+	hi: U64 = 0u64
+}
+
+def AsciiSet {
+	@Inline
+	@NoGC
+	fun Empty() -> AsciiSet {
+		AsciiSet{ lo: 0u64; hi: 0u64 }
+	}
+
+	@Inline
+	@NoGC
+	fun AddByte(var self, b: U8) {
+		if b < 64u8 {
+			self.lo = self.lo | (1u64 << (b as U64))
+		} else if b < 128u8 {
+			self.hi = self.hi | (1u64 << ((b - 64u8) as U64))
+		}
+	}
+
+	@Inline
+	@NoGC
+	fun AddRange(var self, a: U8, z: U8) {
+		var c = a as I64
+		let end = z as I64
+		for c <= end && c < 128 {
+			self.AddByte(c as U8)
+			c += 1
+		}
+	}
+
+	@Inline
+	@NoGC
+	fun Contains(self, b: U8) -> Bool {
+		if b < 64u8 {
+			return (self.lo & (1u64 << (b as U64))) != 0u64
+		}
+		if b < 128u8 {
+			return (self.hi & (1u64 << ((b - 64u8) as U64))) != 0u64
+		}
+		false
+	}
+
+	@Inline
+	@NoGC
+	fun IsEmpty(self) -> Bool {
+		self.lo == 0u64 && self.hi == 0u64
+	}
+}
+
+/// One compiled NFA state matching bytes in `set`.
+/// - If `selfLoop` is true, matching leaves bit `i` active as well as advancing to `i + 1`.
+/// - If `optional` is true, state `i` can be skipped via epsilon to `i + 1`.
+struct FastState {
+	lo: U64 = 0u64
+	hi: U64 = 0u64
+	selfLoop: Bool = false
+	optional: Bool = false
+}
+
+/// Precompiled zero-allocation anchored ASCII regex.
+pub struct FastRegex {
+	states: List[FastState]
+	isFixedLen: Bool
+	minLen: I64
+}
+
+@NoGC
+fun IsFastDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+@NoGC
+fun IsFastMeta(b: U8) -> Bool {
+	b == b'^' || b == b'$' || b == b'.' || b == b'*' || b == b'+' || b == b'?' || b == b'(' ||
+		b == b')' || b == b'[' || b == b']' || b == b'{' || b == b'}' || b == b'|' || b == b'\\'
+}
+
+@NoGC
+fun IsEscapedLiteral(b: U8) -> Bool {
+	b == b'.' || b == b'-' || b == b'\\' || b == b'/' || b == b'+' || b == b'*' || b == b'?' ||
+		b == b'^' || b == b'$' || b == b'(' || b == b')' || b == b'[' || b == b']' || b == b'{' ||
+		b == b'}' || b == b'|'
+}
+
+struct ParsedClass {
+	set: AsciiSet
+	next: I64
+}
+
+fun ParseFastClass(pat: String, start: I64, end: I64) -> ?ParsedClass {
+	var i = start + 1 // skip '['
+	if i >= end || pat.ByteAt(i) == b'^' {
+		return .None
+	}
+	var set = AsciiSet.Empty()
+	var count: I64 = 0
+	for i < end {
+		let b = pat.ByteAt(i)
+		if b == b']' {
+			if count == 0 {
+				return .None
+			}
+			return .Some(ParsedClass{ set: set; next: i + 1 })
+		}
+		if b >= 128u8 {
+			return .None
+		}
+		var ch = b
+		if b == b'\\' {
+			if i + 1 >= end {
+				return .None
+			}
+			let esc = pat.ByteAt(i + 1)
+			if esc == b'd' {
+				set.AddRange(b'0', b'9')
+				count += 1
+				i += 2
+				continue
+			}
+			if !IsEscapedLiteral(esc) {
+				return .None
+			}
+			ch = esc
+			i += 2
+		} else {
+			if b == b'[' {
+				return .None
+			}
+			i += 1
+		}
+		// Check range `ch-hi`
+		if i + 1 < end && pat.ByteAt(i) == b'-' && pat.ByteAt(i + 1) != b']' {
+			var hi = pat.ByteAt(i + 1)
+			if hi >= 128u8 {
+				return .None
+			}
+			if hi == b'\\' {
+				if i + 2 >= end {
+					return .None
+				}
+				let esc2 = pat.ByteAt(i + 2)
+				if !IsEscapedLiteral(esc2) {
+					return .None
+				}
+				hi = esc2
+				i += 3
+			} else {
+				i += 2
+			}
+			if ch > hi {
+				return .None
+			}
+			set.AddRange(ch, hi)
+			count += 1
+		} else {
+			set.AddByte(ch)
+			count += 1
+		}
+	}
+	.None
+}
+
+struct ParsedQuant {
+	minRep: I64
+	maxRep: I64 // -1 means unbounded
+	next: I64
+}
+
+fun ParseFastQuant(pat: String, pos: I64, end: I64) -> ?ParsedQuant {
+	if pos >= end {
+		return .Some(ParsedQuant{ minRep: 1; maxRep: 1; next: pos })
+	}
+	let b = pat.ByteAt(pos)
+	if b == b'*' {
+		return .Some(ParsedQuant{ minRep: 0; maxRep: -1; next: pos + 1 })
+	}
+	if b == b'+' {
+		return .Some(ParsedQuant{ minRep: 1; maxRep: -1; next: pos + 1 })
+	}
+	if b == b'?' {
+		return .Some(ParsedQuant{ minRep: 0; maxRep: 1; next: pos + 1 })
+	}
+	if b != b'{' {
+		return .Some(ParsedQuant{ minRep: 1; maxRep: 1; next: pos })
+	}
+	var i = pos + 1
+	var minV: I64 = 0
+	var minDigits: I64 = 0
+	for i < end && IsFastDigit(pat.ByteAt(i)) {
+		minV = minV * 10 + (pat.ByteAt(i) - b'0') as I64
+		if minV > FAST_REGEX_MAX_STATES {
+			return .None
+		}
+		minDigits += 1
+		i += 1
+	}
+	if minDigits == 0 || i >= end {
+		return .None
+	}
+	if pat.ByteAt(i) == b'}' {
+		return .Some(ParsedQuant{ minRep: minV; maxRep: minV; next: i + 1 })
+	}
+	if pat.ByteAt(i) != b',' {
+		return .None
+	}
+	i += 1
+	if i < end && pat.ByteAt(i) == b'}' {
+		return .Some(ParsedQuant{ minRep: minV; maxRep: -1; next: i + 1 })
+	}
+	var maxV: I64 = 0
+	var maxDigits: I64 = 0
+	for i < end && IsFastDigit(pat.ByteAt(i)) {
+		maxV = maxV * 10 + (pat.ByteAt(i) - b'0') as I64
+		if maxV > FAST_REGEX_MAX_STATES {
+			return .None
+		}
+		maxDigits += 1
+		i += 1
+	}
+	if maxDigits == 0 || i >= end || pat.ByteAt(i) != b'}' || maxV < minV {
+		return .None
+	}
+	.Some(ParsedQuant{ minRep: minV; maxRep: maxV; next: i + 1 })
+}
+
+/// Attempts to compile `pat` into a zero-allocation `FastRegex`. Returns `.None` if unsupported.
+pub fun TryCompileFastRegex(pat: String) -> ?FastRegex {
+	let n = pat.Len()
+	if n < 3 || pat.ByteAt(0) != b'^' || pat.ByteAt(n - 1) != b'$' {
+		return .None
+	}
+	// Reject trailing escaped `\$`.
+	var backslashes: I64 = 0
+	var k = n - 2
+	for k >= 0 && pat.ByteAt(k) == b'\\' {
+		backslashes += 1
+		k -= 1
+	}
+	if (backslashes & 1) != 0 {
+		return .None
+	}
+	let end = n - 1
+	var pos: I64 = 1
+	let states: List[FastState] = List[FastState].WithCapacity(12)
+	var minLen: I64 = 0
+	var isFixed = true
+
+	for pos < end {
+		var set = AsciiSet.Empty()
+		let b = pat.ByteAt(pos)
+		if b >= 128u8 {
+			return .None
+		}
+		if b == b'[' {
+			match ParseFastClass(pat, pos, end) {
+				.Some(pc) => {
+					set = pc.set
+					pos = pc.next
+				}
+				.None => return .None
+			}
+		} else if b == b'\\' {
+			if pos + 1 >= end {
+				return .None
+			}
+			let esc = pat.ByteAt(pos + 1)
+			if esc == b'd' {
+				set.AddRange(b'0', b'9')
+			} else if IsEscapedLiteral(esc) {
+				set.AddByte(esc)
+			} else {
+				return .None
+			}
+			pos += 2
+		} else if IsFastMeta(b) {
+			return .None
+		} else {
+			set.AddByte(b)
+			pos += 1
+		}
+		if set.IsEmpty() {
+			return .None
+		}
+		let q = match ParseFastQuant(pat, pos, end) {
+			.Some(pq) => pq
+			.None => return .None
+		}
+		pos = q.next
+		// Reject lazy quantifiers like `*?`, `+?`.
+		if pos < end && pat.ByteAt(pos) == b'?' {
+			return .None
+		}
+		if q.minRep != q.maxRep {
+			isFixed = false
+		}
+		minLen += q.minRep
+
+		// Emit required exact copies.
+		var r: I64 = 0
+		for r < q.minRep {
+			if states.Len() >= FAST_REGEX_MAX_STATES {
+				return .None
+			}
+			states.Push(FastState{
+				lo: set.lo
+				hi: set.hi
+				selfLoop: false
+				optional: false
+			})
+			r += 1
+		}
+		if q.maxRep < 0 {
+			// Unbounded tail: `*` adds an optional self-looping state; `+` turns the last required copy into a self-loop.
+			if q.minRep == 0 {
+				if states.Len() >= FAST_REGEX_MAX_STATES {
+					return .None
+				}
+				states.Push(FastState{
+					lo: set.lo
+					hi: set.hi
+					selfLoop: true
+					optional: true
+				})
+			} else {
+				let lastIdx = states.Len() - 1
+				var st = states[lastIdx]
+				st.selfLoop = true
+				states.Set(lastIdx, st)
+			}
+		} else {
+			var extra = q.maxRep - q.minRep
+			for extra > 0 {
+				if states.Len() >= FAST_REGEX_MAX_STATES {
+					return .None
+				}
+				states.Push(FastState{
+					lo: set.lo
+					hi: set.hi
+					selfLoop: false
+					optional: true
+				})
+				extra -= 1
+			}
+		}
+	}
+
+	if states.Len() == 0 {
+		return .None
+	}
+	.Some(FastRegex{ states: states; isFixedLen: isFixed; minLen: minLen })
+}
+
+@NoGC
+fun FastStateMatchesByte(lo: U64, hi: U64, b: U8) -> Bool {
+	if b < 64u8 {
+		return (lo & (1u64 << (b as U64))) != 0u64
+	}
+	if b < 128u8 {
+		return (hi & (1u64 << ((b - 64u8) as U64))) != 0u64
+	}
+	false
+}
+
+def FastRegex {
+	/// Returns `true` iff `s` matches the anchored pattern completely (zero allocation, `@NoGC`).
+	@NoGC
+	pub fun IsMatch(self, s: String) -> Bool {
+		let n = s.Len()
+		if n < self.minLen {
+			return false
+		}
+		let sLen = self.states.Len()
+		if self.isFixedLen {
+			if n != self.minLen {
+				return false
+			}
+			fixed (s) {
+				unsafe {
+					let sp = s.AsPtr()
+					var i: I64 = 0
+					for i < sLen {
+						let st = self.states[i]
+						if !FastStateMatchesByte(st.lo, st.hi, *(sp + i)) {
+							return false
+						}
+						i += 1
+					}
+				}
+			}
+			return true
+		}
+
+		// Exact NFA bitset simulation handles arbitrary overlaps in O(n * sLen) time, 0 allocs.
+		let acceptBit = 1u64 << (sLen as U64)
+		var stateMask = 1u64
+		// Epsilon closure from start state 0.
+		var ec: I64 = 0
+		for ec < sLen && self.states[ec].optional {
+			stateMask = stateMask | (1u64 << ((ec + 1) as U64))
+			ec += 1
+		}
+		fixed (s) {
+			unsafe {
+				let sp = s.AsPtr()
+				var pos: I64 = 0
+				for pos < n {
+					let b = *(sp + pos)
+					if b >= 128u8 {
+						return false
+					}
+					var nextMask = 0u64
+					var active = stateMask & ~acceptBit
+					var si: I64 = 0
+					for active != 0u64 {
+						if (active & 1u64) != 0u64 {
+							let st = self.states[si]
+							if FastStateMatchesByte(st.lo, st.hi, b) {
+								if st.selfLoop {
+									nextMask = nextMask | (1u64 << (si as U64))
+								}
+								nextMask = nextMask | (1u64 << ((si + 1) as U64))
+							}
+						}
+						active = active >> 1u64
+						si += 1
+					}
+					if nextMask == 0u64 {
+						return false
+					}
+					// Expand epsilon transitions for newly activated optional states.
+					var ei: I64 = 0
+					for ei < sLen {
+						let bit = 1u64 << (ei as U64)
+						if (nextMask & bit) != 0u64 && self.states[ei].optional {
+							nextMask = nextMask | (bit << 1u64)
+						}
+						ei += 1
+					}
+					stateMask = nextMask
+					pos += 1
+				}
+			}
+		}
+		(stateMask & acceptBit) != 0u64
+	}
+}

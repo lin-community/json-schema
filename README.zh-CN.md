@@ -4,7 +4,7 @@
 
 纯 Lin 实现的 **JSON Schema Draft 2020-12** 编译器与校验器，采用扁平 Arena、预编译正则、有界错误收集与确定性结构化诊断。
 
-要求 Lin `>=0.22.0`。依赖：`lin-community/regex >=0.1.1`。
+要求 Lin `>=0.22.0-rc.1`。依赖：`lin-community/regex >=0.1.1`。
 
 ## 功能特性
 
@@ -24,17 +24,29 @@
 - **可选 format 断言**：纯 Lin 实现 `email`、`uuid`、`date`、`date-time`、`uri`、`ipv4`、`ipv6`，热路径标注 `@NoGC`；通过 `assertFormat: true` 开启（Draft 2020-12 默认仅作注解）。
 - **硬预算保护**：`SchemaLimits` 在 JSON 解析、节点分配、正则编译、递归与 `uniqueItems` 二次复杂度工作之前检查；重复 JSON 键由严格 `std.json` 直接拒绝。
 
-## 近期变更（`0.1.3`）
+## 近期变更（`0.1.5`）
 
-- 新增零分配 `@NoGC` `FastRegex` NFA 位集合编译器（`src/fast_regex.lin`），加速锚定 ASCII 字符类 `pattern` / `patternProperties` 匹配，复杂模式自动回退到 `lin-community/regex`。
-- 为格式校验与关键字校验热路径添加 `@NoGC` 标注。
-- 迁移 `std.json` 别名，适配 Lin `>=0.22.0` 并清零编译告警。
+- **紧凑 `FastNode` 与拆分规则边表**：编译期构建 36 字节 `FastNode` 与 `NumRule`/`StrRule`/`ArrRule`/`ObjRule`/`CombRule` 边表，融合 `required` 与 `properties` 查询（对象哈希查询减半）、按校验成本分层排序必填字段并加速纯字符串 `enum`（校验提速 **2.15×–2.90×**）。
+- **O(n) 位并行 `FastRegex`**：为锚定 ASCII 模式预计算 128 项 `U64` 状态转移位掩码表（每字节 4 条指令，彻底消除内层状态循环）。
+- **栈上路径跟踪与零分配接口（`0 breaking`）**：新增 `IsValid`、`IsValidWith`、`IsValidJson` 与 `ValidateInto`（合法实例 `0 B / 0 allocs`），新增 SIMD `CountCodePoints`、零分配流式 FNV-1a `JsonValueHash` 与同构字符串/整数 `uniqueItems` 快路径（200 项 `uniqueItems` 提速 **5.24×**）。
+
+## 性能基准
+
+Apple Silicon（`aarch64-macos`），`Lin 0.22.0-rc.1`（`--opt speed`）：
+
+| 场景 | `json-schema 0.1.4` | `json-schema 0.1.5` | 加速比 | 分配（`0.1.5`） |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchValidateSmallObjectValid` | 2.8 us（`604 B / 3`） | **1.3 us**（`IsValid` **1.1 us**） | **2.15×** *（`IsValid` 2.55×）* | `49 B / 1`（`IsValid`/`Into` `0 B / 0`） |
+| `BenchValidateFailFastInvalid` | 2.7 us（`1.2 KB / 10`） | **963.4 ns** | **2.80×** | `383 B / 5` |
+| `BenchValidate1000ArrayItems` | 2.5 ms（`48.6 MB/s`） | **1.1 ms**（`IsValid` **1.0 ms**，`115.7 MB/s`） | **2.27×** *（`IsValid` 2.50×）* | **`0 B / 0`** |
+| `BenchValidateSmallObjectNoPattern` | 2.3 us（`610 B / 3`） | **1.1 us** | **2.09×** | `48 B / 1` |
+| `Validate`（`uniqueItems`，200 字符串） | 159.1 us | **30.4 us** | **5.24×** | — |
 
 ## 安装与导入
 
 ```toml
 [dependencies]
-json_schema = { pkg = "lin-community/json-schema", version = "0.1.3" }
+json_schema = { pkg = "lin-community/json-schema", version = "0.1.5" }
 ```
 
 或执行 `lin add lin-community/json-schema --as json_schema`，随后：
@@ -95,8 +107,12 @@ pub fun Main() {
   - `CompileWithRegistryAndLimits(schemaJson: String, registry: SchemaRegistry, limits: SchemaLimits) -> CompiledSchema ! SchemaError`
   - `CompileValueWithRegistry(schema: json.JsonValue, registry: SchemaRegistry) -> CompiledSchema ! SchemaError`
 - 校验：
-  - `Validate(compiled: CompiledSchema, value: json.JsonValue) -> ValidationResult ! SchemaError`
-  - `ValidateWith(compiled: CompiledSchema, value: json.JsonValue, opts: ValidateOptions) -> ValidationResult ! SchemaError`
+  - `Validate(compiled: CompiledSchema, value: json.Value) -> ValidationResult ! SchemaError`
+  - `ValidateWith(compiled: CompiledSchema, value: json.Value, opts: ValidateOptions) -> ValidationResult ! SchemaError`
+  - `ValidateInto(compiled: CompiledSchema, value: json.Value, opts: ValidateOptions, errors: List[ValidationError]) -> Bool ! SchemaError`
+  - `IsValid(compiled: CompiledSchema, value: json.Value) -> Bool ! SchemaError`
+  - `IsValidWith(compiled: CompiledSchema, value: json.Value, opts: ValidateOptions) -> Bool ! SchemaError`
+  - `IsValidJson(compiled: CompiledSchema, jsonText: String) -> Bool ! SchemaError`
   - `ValidateJson(compiled: CompiledSchema, jsonText: String) -> ValidationResult ! SchemaError`
   - `ValidateJsonWith(compiled: CompiledSchema, jsonText: String, opts: ValidateOptions) -> ValidationResult ! SchemaError`
   - `ValidateText(schemaJson: String, jsonText: String) -> ValidationResult ! SchemaError`

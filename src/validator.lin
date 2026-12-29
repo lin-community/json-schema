@@ -1,9 +1,18 @@
-//! Read-only JSON Schema Draft 2020-12 validation engine over the Flat Arena.
+//! Read-only JSON Schema Draft 2020-12 validation engine over the Flat Arena + Compact Fast Tables.
 
+import core.mem as mem
 import std.json
 import regex
 
-/// One instance-path segment: either an object key token or an array index.
+const PATH_STACK_CAP: I64 = 32
+
+// Compact stack path segment kinds (zero GC pointers for depth < 32).
+const PK_INDEX: U8 = 0u8
+const PK_REQ_PROP: U8 = 1u8
+const PK_OPT_PROP: U8 = 2u8
+const PK_DYN_KEY: U8 = 3u8
+
+/// Overflow path segment used only when nesting depth exceeds `PATH_STACK_CAP` (32).
 struct PathSeg {
 	isIndex: Bool
 	index: I64
@@ -14,14 +23,27 @@ struct Eval {
 	nodes: List[SchemaNode]
 	regexes: List[regex.Regex]
 	fastRegexes: List[?FastRegex]
+	fastNodes: List[FastNode]
+	numRules: List[NumRule]
+	strRules: List[StrRule]
+	arrRules: List[ArrRule]
+	objRules: List[ObjRule]
+	combRules: List[CombRule]
+	strEnums: List[List[String]]
 	limits: SchemaLimits
 	failFast: Bool
 	assertFormat: Bool
-	errors: List[ValidationError]
+	trackPath: Bool
+	errors: ?List[ValidationError]
 	halted: Bool
 	limitHit: Bool
 	suppress: I64
-	path: List[PathSeg]
+	pathLen: I64
+	pathKind: Array[U8, 32]
+	pathA: Array[I64, 32]
+	pathB: Array[I64, 32]
+	dynKeys: ?List[String]
+	overflowPath: ?List[PathSeg]
 }
 
 fun AppendEscapedToken(sb: StringBuilder, token: String) {
@@ -41,21 +63,50 @@ fun AppendEscapedToken(sb: StringBuilder, token: String) {
 }
 
 def Eval {
+	@Inline
+	fun NodeLoc(self, nodeId: I32) -> String {
+		self.nodes[nodeId as I64].loc
+	}
+
 	fun BuildInstancePath(self) -> String {
-		if self.path.Len() == 0 {
+		if self.pathLen == 0 {
 			return ""
 		}
-		let sb = StringBuilder.WithCapacity(self.path.Len() * 12)
+		let sb = StringBuilder.WithCapacity(self.pathLen * 12)
+		let stackLimit = if self.pathLen < PATH_STACK_CAP {
+			self.pathLen
+		} else {
+			PATH_STACK_CAP
+		}
 		var i = 0
-		for i < self.path.Len() {
-			let seg = self.path[i]
+		for i < stackLimit {
 			sb.AppendByte(b'/')
-			if seg.isIndex {
-				sb.AppendI64(seg.index)
+			let k = self.pathKind[i]
+			if k == PK_INDEX {
+				sb.AppendI64(self.pathA[i])
+			} else if k == PK_REQ_PROP {
+				AppendEscapedToken(sb, self.objRules[self.pathA[i]].reqProps[self.pathB[i]].key)
+			} else if k == PK_OPT_PROP {
+				AppendEscapedToken(sb, self.objRules[self.pathA[i]].optProps[self.pathB[i]].key)
 			} else {
-				AppendEscapedToken(sb, seg.key)
+				if let .Some(dk) = self.dynKeys {
+					AppendEscapedToken(sb, dk[self.pathA[i]])
+				}
 			}
 			i += 1
+		}
+		if let .Some(op) = self.overflowPath {
+			var oi = 0
+			for oi < op.Len() {
+				let seg = op[oi]
+				sb.AppendByte(b'/')
+				if seg.isIndex {
+					sb.AppendI64(seg.index)
+				} else {
+					AppendEscapedToken(sb, seg.key)
+				}
+				oi += 1
+			}
 		}
 		sb.Build()
 	}
@@ -67,11 +118,19 @@ def Eval {
 		if self.halted {
 			return
 		}
-		if self.errors.Len() >= self.limits.maxErrors {
+		let errList = match self.errors {
+			.Some(el) => el
+			.None => {
+				let fresh = List[ValidationError].WithCapacity(4)
+				self.errors = .Some(fresh)
+				fresh
+			}
+		}
+		if errList.Len() >= self.limits.maxErrors {
 			self.halted = true
 			return
 		}
-		self.errors.Push(ValidationError{
+		errList.Push(ValidationError{
 			instancePath: self.BuildInstancePath()
 			schemaPath: schemaPath
 			keyword: keyword
@@ -82,6 +141,15 @@ def Eval {
 		}
 	}
 
+	fun AddNodeError(var self, nodeId: I32, suffix: String, keyword: String, message: String) {
+		if self.suppress > 0 || self.halted {
+			return
+		}
+		let loc = self.NodeLoc(nodeId)
+		let sp = if suffix.Len() == 0 { loc } else { loc + suffix }
+		self.AddError(sp, keyword, message)
+	}
+
 	fun Probe(var self, nodeId: I32, value: json.Value, depth: I64, refHops: I64) -> Bool {
 		self.suppress += 1
 		let ok = self.EvalNode(nodeId, value, depth, refHops)
@@ -89,28 +157,140 @@ def Eval {
 		ok
 	}
 
+	fun PushOverflow(var self, seg: PathSeg) {
+		match self.overflowPath {
+			.Some(op) => op.Push(seg)
+			.None => {
+				let op = List[PathSeg].WithCapacity(8)
+				op.Push(seg)
+				self.overflowPath = .Some(op)
+			}
+		}
+	}
+
+	fun PopOverflow(var self) {
+		if let .Some(op) = self.overflowPath {
+			_ = op.Pop()
+		}
+	}
+
+	@Inline
+	fun EvalWithReqProp(var self, nodeId: I32, value: json.Value, objIdx: I64, propIdx: I64, depth: I64) -> Bool {
+		if !self.trackPath || self.suppress > 0 {
+			return self.EvalNode(nodeId, value, depth, 0)
+		}
+		let d = self.pathLen
+		if d < PATH_STACK_CAP {
+			self.pathKind[d] = PK_REQ_PROP
+			self.pathA[d] = objIdx
+			self.pathB[d] = propIdx
+			self.pathLen = d + 1
+			let ok = self.EvalNode(nodeId, value, depth, 0)
+			self.pathLen = d
+			return ok
+		}
+		self.PushOverflow(PathSeg{
+			isIndex: false
+			index: 0
+			key: self.objRules[objIdx].reqProps[propIdx].key
+		})
+		self.pathLen = d + 1
+		let ok = self.EvalNode(nodeId, value, depth, 0)
+		self.PopOverflow()
+		self.pathLen = d
+		ok
+	}
+
+	@Inline
+	fun EvalWithOptProp(var self, nodeId: I32, value: json.Value, objIdx: I64, propIdx: I64, depth: I64) -> Bool {
+		if !self.trackPath || self.suppress > 0 {
+			return self.EvalNode(nodeId, value, depth, 0)
+		}
+		let d = self.pathLen
+		if d < PATH_STACK_CAP {
+			self.pathKind[d] = PK_OPT_PROP
+			self.pathA[d] = objIdx
+			self.pathB[d] = propIdx
+			self.pathLen = d + 1
+			let ok = self.EvalNode(nodeId, value, depth, 0)
+			self.pathLen = d
+			return ok
+		}
+		self.PushOverflow(PathSeg{
+			isIndex: false
+			index: 0
+			key: self.objRules[objIdx].optProps[propIdx].key
+		})
+		self.pathLen = d + 1
+		let ok = self.EvalNode(nodeId, value, depth, 0)
+		self.PopOverflow()
+		self.pathLen = d
+		ok
+	}
+
 	fun EvalWithKey(var self, nodeId: I32, value: json.Value, key: String, depth: I64) -> Bool {
-		self.path.Push(PathSeg{ isIndex: false; index: 0; key: key })
+		if !self.trackPath || self.suppress > 0 {
+			return self.EvalNode(nodeId, value, depth, 0)
+		}
+		let d = self.pathLen
+		if d < PATH_STACK_CAP {
+			let dk = match self.dynKeys {
+				.Some(list) => list
+				.None => {
+					let fresh = List[String].WithCapacity(4)
+					self.dynKeys = .Some(fresh)
+					fresh
+				}
+			}
+			let kidx = dk.Len()
+			dk.Push(key)
+			self.pathKind[d] = PK_DYN_KEY
+			self.pathA[d] = kidx
+			self.pathLen = d + 1
+			let ok = self.EvalNode(nodeId, value, depth, 0)
+			_ = dk.Pop()
+			self.pathLen = d
+			return ok
+		}
+		self.PushOverflow(PathSeg{ isIndex: false; index: 0; key: key })
+		self.pathLen = d + 1
 		let ok = self.EvalNode(nodeId, value, depth, 0)
-		_ = self.path.Pop()
+		self.PopOverflow()
+		self.pathLen = d
 		ok
 	}
 
+	@Inline
 	fun EvalWithIndex(var self, nodeId: I32, value: json.Value, index: I64, depth: I64) -> Bool {
-		self.path.Push(PathSeg{ isIndex: true; index: index; key: "" })
+		if !self.trackPath || self.suppress > 0 {
+			return self.EvalNode(nodeId, value, depth, 0)
+		}
+		let d = self.pathLen
+		if d < PATH_STACK_CAP {
+			self.pathKind[d] = PK_INDEX
+			self.pathA[d] = index
+			self.pathLen = d + 1
+			let ok = self.EvalNode(nodeId, value, depth, 0)
+			self.pathLen = d
+			return ok
+		}
+		self.PushOverflow(PathSeg{ isIndex: true; index: index; key: "" })
+		self.pathLen = d + 1
 		let ok = self.EvalNode(nodeId, value, depth, 0)
-		_ = self.path.Pop()
+		self.PopOverflow()
+		self.pathLen = d
 		ok
 	}
 
-	fun CheckCombinators(var self, node: SchemaNode, value: json.Value, loc: String, depth: I64) -> Bool {
+	fun CheckCombinators(var self, nodeId: I32, combIdx: I32, value: json.Value, depth: I64) -> Bool {
+		let cr = self.combRules[combIdx as I64]
 		var valid = true
 		var ai = 0
-		for ai < node.allOf.Len() {
-			let ok = self.EvalNode(node.allOf[ai], value, depth + 1, 0)
+		for ai < cr.allOf.Len() {
+			let ok = self.EvalNode(cr.allOf[ai], value, depth + 1, 0)
 			if !ok {
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
@@ -119,11 +299,11 @@ def Eval {
 			}
 			ai += 1
 		}
-		if node.anyOf.Len() > 0 {
+		if cr.anyOf.Len() > 0 {
 			var passed = false
 			var yi = 0
-			for yi < node.anyOf.Len() {
-				if self.Probe(node.anyOf[yi], value, depth + 1, 0) {
+			for yi < cr.anyOf.Len() {
+				if self.Probe(cr.anyOf[yi], value, depth + 1, 0) {
 					passed = true
 					break
 				}
@@ -133,18 +313,18 @@ def Eval {
 				yi += 1
 			}
 			if !passed {
-				self.AddError(loc + "/anyOf", "anyOf", "value does not match any schema in anyOf")
+				self.AddNodeError(nodeId, "/anyOf", "anyOf", "value does not match any schema in anyOf")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		if node.oneOf.Len() > 0 {
+		if cr.oneOf.Len() > 0 {
 			var count: I64 = 0
 			var oi = 0
-			for oi < node.oneOf.Len() {
-				if self.Probe(node.oneOf[oi], value, depth + 1, 0) {
+			for oi < cr.oneOf.Len() {
+				if self.Probe(cr.oneOf[oi], value, depth + 1, 0) {
 					count += 1
 					if count > 1 {
 						break
@@ -156,18 +336,18 @@ def Eval {
 				oi += 1
 			}
 			if count != 1 {
-				self.AddError(loc + "/oneOf", "oneOf", "value must match exactly one schema in oneOf")
+				self.AddNodeError(nodeId, "/oneOf", "oneOf", "value must match exactly one schema in oneOf")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		if node.notNode >= 0 {
-			if self.Probe(node.notNode, value, depth + 1, 0) {
-				self.AddError(loc + "/not", "not", "value must not match schema in not")
+		if cr.notNode >= 0 {
+			if self.Probe(cr.notNode, value, depth + 1, 0) {
+				self.AddNodeError(nodeId, "/not", "not", "value must not match schema in not")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
@@ -175,27 +355,27 @@ def Eval {
 				return false
 			}
 		}
-		if node.ifNode >= 0 {
-			let cond = self.Probe(node.ifNode, value, depth + 1, 0)
+		if cr.ifNode >= 0 {
+			let cond = self.Probe(cr.ifNode, value, depth + 1, 0)
 			if self.limitHit {
 				return false
 			}
 			if cond {
-				if node.thenNode >= 0 {
-					let ok = self.EvalNode(node.thenNode, value, depth + 1, 0)
+				if cr.thenNode >= 0 {
+					let ok = self.EvalNode(cr.thenNode, value, depth + 1, 0)
 					if !ok {
 						valid = false
-						if self.halted {
+						if self.halted || (self.failFast && self.suppress > 0) {
 							return false
 						}
 					}
 				}
 			} else {
-				if node.elseNode >= 0 {
-					let ok = self.EvalNode(node.elseNode, value, depth + 1, 0)
+				if cr.elseNode >= 0 {
+					let ok = self.EvalNode(cr.elseNode, value, depth + 1, 0)
 					if !ok {
 						valid = false
-						if self.halted {
+						if self.halted || (self.failFast && self.suppress > 0) {
 							return false
 						}
 					}
@@ -206,119 +386,145 @@ def Eval {
 	}
 
 	fun EvalNode(var self, nodeId: I32, value: json.Value, depth: I64, refHops: I64) -> Bool {
-		if self.halted {
-			return false
-		}
-		if self.limitHit {
+		if self.halted || self.limitHit {
 			return false
 		}
 		if depth > self.limits.maxEvalDepth {
 			self.limitHit = true
 			return false
 		}
-		if nodeId < 0 || nodeId as I64 >= self.nodes.Len() {
+		if nodeId < 0 || nodeId as I64 >= self.fastNodes.Len() {
 			self.limitHit = true
 			return false
 		}
-		let node = self.nodes[nodeId as I64]
-		let loc = node.loc
+		let fn = self.fastNodes[nodeId as I64]
+		let flg = fn.flags
+		if flg == 0u32 {
+			return true
+		}
 		var valid = true
-		if node.refNode >= 0 {
+		if (flg & FN_HAS_REF) != 0u32 {
 			if refHops + 1 > self.limits.maxRefHops {
 				self.limitHit = true
 				return false
 			}
-			let ok = self.EvalNode(node.refNode, value, depth + 1, refHops + 1)
+			let ok = self.EvalNode(fn.refNode, value, depth + 1, refHops + 1)
 			if !ok {
 				valid = false
-				if self.halted || self.limitHit {
+				if self.halted || self.limitHit || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		if node.alwaysFail {
-			self.AddError(loc, "false", "schema is false")
+		if (flg & FN_ALWAYS_FAIL) != 0u32 {
+			self.AddNodeError(nodeId, "", "false", "schema is false")
 			return false
 		}
-		if node.typeRestricted && !ValueMatchesType(node.typeMask, value) {
-			self.AddError(loc + "/type", "type", "value does not match expected type")
+		if (flg & FN_TYPE_RESTRICTED) != 0u32 && !ValueMatchesType(fn.typeMask, value) {
+			self.AddNodeError(nodeId, "/type", "type", "value does not match expected type")
 			return false
 		}
-		if node.hasConst {
-			if !JsonDeepEqual(value, node.constValue) {
-				self.AddError(loc + "/const", "const", "value does not equal const")
+		if (flg & FN_HAS_CONST) != 0u32 {
+			if !JsonDeepEqual(value, self.nodes[nodeId as I64].constValue) {
+				self.AddNodeError(nodeId, "/const", "const", "value does not equal const")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		if node.hasEnum {
+		if (flg & FN_HAS_ENUM) != 0u32 {
 			var found = false
-			var ei = 0
-			for ei < node.enumValues.Len() {
-				if JsonDeepEqual(value, node.enumValues[ei]) {
-					found = true
-					break
+			if (flg & FN_HAS_STR_ENUM) != 0u32 {
+				if let .Str(sv) = value {
+					let strs = self.strEnums[fn.strEnumIdx as I64]
+					var ei = 0
+					for ei < strs.Len() {
+						if sv == strs[ei] {
+							found = true
+							break
+						}
+						ei += 1
+					}
 				}
-				ei += 1
+			} else {
+				let evs = self.nodes[nodeId as I64].enumValues
+				var ei = 0
+				for ei < evs.Len() {
+					if JsonDeepEqual(value, evs[ei]) {
+						found = true
+						break
+					}
+					ei += 1
+				}
 			}
 			if !found {
-				self.AddError(loc + "/enum", "enum", "value is not one of the enum values")
+				self.AddNodeError(nodeId, "/enum", "enum", "value is not one of the enum values")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		match value {
-			.Int(_) => {
-				if !self.CheckNumbers(node, value, loc) {
-					valid = false
-					if self.halted {
-						return false
+		if (flg & (FN_HAS_NUM | FN_HAS_STR | FN_HAS_ARR | FN_HAS_OBJ)) != 0u32 {
+			match value {
+				.Int(iv) => {
+					if (flg & FN_HAS_NUM) != 0u32 {
+						if !self.CheckIntNumber(nodeId, fn.numIdx, iv) {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
 					}
 				}
-			}
-			.Float(_) => {
-				if !self.CheckNumbers(node, value, loc) {
-					valid = false
-					if self.halted {
-						return false
+				.Float(fv) => {
+					if (flg & FN_HAS_NUM) != 0u32 {
+						if !self.CheckFloatNumber(nodeId, fn.numIdx, fv) {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
 					}
 				}
-			}
-			.Str(s) => {
-				if !self.CheckString(node, s, loc) {
-					valid = false
-					if self.halted {
-						return false
+				.Str(s) => {
+					if (flg & FN_HAS_STR) != 0u32 {
+						if !self.CheckString(nodeId, fn.strIdx, s) {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
 					}
 				}
-			}
-			.Arr(items) => {
-				if !self.CheckArray(node, items, loc, depth) {
-					valid = false
-					if self.halted {
-						return false
+				.Arr(items) => {
+					if (flg & FN_HAS_ARR) != 0u32 {
+						if !self.CheckArray(nodeId, fn.arrIdx, items, depth) {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
 					}
 				}
-			}
-			.Obj(m) => {
-				if !self.CheckObject(node, m, loc, depth) {
-					valid = false
-					if self.halted {
-						return false
+				.Obj(m) => {
+					if (flg & FN_HAS_OBJ) != 0u32 {
+						if !self.CheckObject(nodeId, fn.objIdx, m, depth) {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
 					}
 				}
+				_ => {}
 			}
-			_ => {}
 		}
-		if node.allOf.Len() > 0 || node.anyOf.Len() > 0 || node.oneOf.Len() > 0 ||
-				node.notNode >= 0 || node.ifNode >= 0 {
-			if !self.CheckCombinators(node, value, loc, depth) {
+		if (flg & FN_HAS_COMB) != 0u32 {
+			if !self.CheckCombinators(nodeId, fn.combIdx, value, depth) {
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
@@ -327,6 +533,83 @@ def Eval {
 			return false
 		}
 		valid
+	}
+}
+
+fun MakeEval(
+	compiled: CompiledSchema,
+	opts: ValidateOptions,
+	errors: ?List[ValidationError],
+	trackPath: Bool,
+	initialSuppress: I64,
+) -> Eval {
+	let hasFast = compiled.fastNodes.Len() == compiled.nodes.Len()
+	if hasFast {
+		// SAFETY: `pathKind`, `pathA`, `pathB` are only read at indices `< pathLen` after being written.
+		let pk: Array[U8, 32] = unsafe mem.Uninit[Array[U8, 32]]()
+		// SAFETY: `pathA` is only read at indices `< pathLen` after being written.
+		let pa: Array[I64, 32] = unsafe mem.Uninit[Array[I64, 32]]()
+		// SAFETY: `pathB` is only read at indices `< pathLen` after being written.
+		let pb: Array[I64, 32] = unsafe mem.Uninit[Array[I64, 32]]()
+		return Eval{
+			nodes: compiled.nodes
+			regexes: compiled.regexes
+			fastRegexes: compiled.fastRegexes
+			fastNodes: compiled.fastNodes
+			numRules: compiled.numRules
+			strRules: compiled.strRules
+			arrRules: compiled.arrRules
+			objRules: compiled.objRules
+			combRules: compiled.combRules
+			strEnums: compiled.strEnums
+			limits: opts.limits
+			failFast: opts.failFast
+			assertFormat: opts.assertFormat
+			trackPath: trackPath
+			errors: errors
+			halted: false
+			limitHit: false
+			suppress: initialSuppress
+			pathLen: 0
+			pathKind: pk
+			pathA: pa
+			pathB: pb
+			dynKeys: .None
+			overflowPath: .None
+		}
+	}
+	let ft = BuildFastTables(compiled.nodes)
+	// SAFETY: `pathKind`, `pathA`, `pathB` are only read at indices `< pathLen` after being written.
+	let pk: Array[U8, 32] = unsafe mem.Uninit[Array[U8, 32]]()
+	// SAFETY: `pathA` is only read at indices `< pathLen` after being written.
+	let pa: Array[I64, 32] = unsafe mem.Uninit[Array[I64, 32]]()
+	// SAFETY: `pathB` is only read at indices `< pathLen` after being written.
+	let pb: Array[I64, 32] = unsafe mem.Uninit[Array[I64, 32]]()
+	Eval{
+		nodes: compiled.nodes
+		regexes: compiled.regexes
+		fastRegexes: compiled.fastRegexes
+		fastNodes: ft.fastNodes
+		numRules: ft.numRules
+		strRules: ft.strRules
+		arrRules: ft.arrRules
+		objRules: ft.objRules
+		combRules: ft.combRules
+		strEnums: ft.strEnums
+		limits: opts.limits
+		failFast: opts.failFast
+		assertFormat: opts.assertFormat
+		trackPath: trackPath
+		errors: errors
+		halted: false
+		limitHit: false
+		suppress: initialSuppress
+		pathLen: 0
+		pathKind: pk
+		pathA: pa
+		pathB: pb
+		dynKeys: .None
+		overflowPath: .None
 	}
 }
 
@@ -341,19 +624,7 @@ pub fun ValidateWith(
 	value: json.Value,
 	opts: ValidateOptions,
 ) -> ValidationResult ! SchemaError {
-	var ev = Eval{
-		nodes: compiled.nodes
-		regexes: compiled.regexes
-		fastRegexes: compiled.fastRegexes
-		limits: opts.limits
-		failFast: opts.failFast
-		assertFormat: opts.assertFormat
-		errors: []
-		halted: false
-		limitHit: false
-		suppress: 0
-		path: List[PathSeg].WithCapacity(16)
-	}
+	var ev = MakeEval(compiled, opts, .None, true, 0)
 	let ok = ev.EvalNode(compiled.root, value, 0, 0)
 	if ev.limitHit {
 		return .Err(SchemaError{
@@ -361,8 +632,63 @@ pub fun ValidateWith(
 			message: "validation exceeded configured limits"
 		})
 	}
-	let isValid = ok && ev.errors.IsEmpty() && !ev.halted
-	.Ok(ValidationResult{ valid: isValid; errors: ev.errors })
+	match ev.errors {
+		.None => .Ok(ValidationResult{ valid: ok && !ev.halted; errors: [] })
+		.Some(errs) => .Ok(ValidationResult{ valid: ok && errs.IsEmpty() && !ev.halted; errors: errs })
+	}
+}
+
+/// Validates a parsed JSON value and appends any validation errors into caller-supplied `errors`,
+/// returning `true` when valid (reuses `errors` buffer with zero allocations on valid instances).
+pub fun ValidateInto(
+	compiled: CompiledSchema,
+	value: json.Value,
+	opts: ValidateOptions,
+	errors: List[ValidationError],
+) -> Bool ! SchemaError {
+	let startErrs = errors.Len()
+	var ev = MakeEval(compiled, opts, .Some(errors), true, 0)
+	let ok = ev.EvalNode(compiled.root, value, 0, 0)
+	if ev.limitHit {
+		return .Err(SchemaError{
+			kind: .LimitExceeded
+			message: "validation exceeded configured limits"
+		})
+	}
+	.Ok(ok && errors.Len() == startErrs && !ev.halted)
+}
+
+/// Zero-allocation boolean validation against a compiled schema with default options (fail-fast, no error list).
+pub fun IsValid(compiled: CompiledSchema, value: json.Value) -> Bool ! SchemaError {
+	IsValidWith(compiled, value, ValidateOptions.FailFast())
+}
+
+/// Zero-allocation boolean validation with explicit options (always fail-fast, suppresses path/error construction).
+pub fun IsValidWith(compiled: CompiledSchema, value: json.Value, opts: ValidateOptions) -> Bool ! SchemaError {
+	let ffOpts = ValidateOptions{ failFast: true; assertFormat: opts.assertFormat; limits: opts.limits }
+	var ev = MakeEval(compiled, ffOpts, .None, false, 1)
+	let ok = ev.EvalNode(compiled.root, value, 0, 0)
+	if ev.limitHit {
+		return .Err(SchemaError{
+			kind: .LimitExceeded
+			message: "validation exceeded configured limits"
+		})
+	}
+	.Ok(ok && !ev.halted)
+}
+
+/// Parses a strict RFC 8259 JSON instance string and returns `true` iff it satisfies `compiled`.
+pub fun IsValidJson(compiled: CompiledSchema, jsonText: String) -> Bool ! SchemaError {
+	let opts = ValidateOptions.FailFast()
+	let maxDepth = if opts.limits.maxEvalDepth < 0 {
+		0
+	} else {
+		opts.limits.maxEvalDepth
+	}
+	match json.ParseWith(jsonText, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: maxDepth }) {
+		.Ok(v) => IsValidWith(compiled, v, opts)
+		.Err(e) => .Err(MapJsonError(e))
+	}
 }
 
 /// Parses a strict RFC 8259 JSON instance string (duplicate keys rejected) and validates it.

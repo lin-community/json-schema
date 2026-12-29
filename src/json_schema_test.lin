@@ -523,3 +523,123 @@ fun TestInstanceDepthAndUniqueLimit(t: ^testing.Test) {
 		.Err(e) => t.Assert(e.kind == .LimitExceeded, "got " + e.ToString())
 	}
 }
+
+@Test
+fun TestZeroAllocIsValidAndValidateIntoAndOverflowPath(t: ^testing.Test) {
+	let schema = #"{"type":"object","required":["id","email","role"],"properties":{"id":{"type":"integer","minimum":1,"maximum":100},"email":{"type":"string","format":"email","pattern":"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$"},"role":{"enum":["admin","user"]}},"additionalProperties":false}"#
+	let c = MustCompile(t, schema)
+
+	// IsValidJson: valid, invalid scalar, disallowed additional property, duplicate JSON key error.
+	t.Assert(t.AssertOk(IsValidJson(c, #"{"id":42,"email":"a@b.co","role":"admin"}"#)), "valid must pass IsValidJson")
+	t.Assert(!t.AssertOk(IsValidJson(c, #"{"id":0,"email":"a@b.co","role":"admin"}"#)), "id=0 must fail")
+	t.Assert(
+		!t.AssertOk(IsValidJson(c, #"{"id":42,"email":"a@b.co","role":"admin","extra":1}"#)),
+		"additionalProperties:false must fail O(1) in IsValidJson",
+	)
+	match IsValidJson(c, #"{"id":1,"id":2}"#) {
+		.Ok(_) => t.Fail("duplicate keys must fail strict JSON parse")
+		.Err(e) => t.Assert(e.kind == .InvalidJson, "expected InvalidJson")
+	}
+
+	// IsValidWith format assertions.
+	let fmtSchema = MustCompile(t, #"{"type":"string","format":"uuid"}"#)
+	let badUuid = t.AssertOk(json.Parse(#""not-a-uuid""#))
+	t.Assert(t.AssertOk(IsValid(fmtSchema, badUuid)), "format ignored by default")
+	t.Assert(
+		!t.AssertOk(IsValidWith(fmtSchema, badUuid, ValidateOptions.WithFormatAssertions())),
+		"format assertion must reject invalid uuid",
+	)
+
+	// ValidateInto preserves existing error prefix and appends new errors cleanly.
+	let errs: List[ValidationError] = [
+		ValidationError{
+			instancePath: "/pre"
+			schemaPath: "#"
+			keyword: "custom"
+			message: "kept"
+		},
+	]
+	let goodVal = t.AssertOk(json.Parse(#"{"id":5,"email":"a@b.co","role":"user"}"#))
+	t.Assert(t.AssertOk(ValidateInto(c, goodVal, ValidateOptions.Default(), errs)), "valid ValidateInto")
+	t.Equal(errs.Len(), 1)
+	let badVal = t.AssertOk(json.Parse(#"{"id":0,"email":"bad","role":"guest","extra":true}"#))
+	t.Assert(!t.AssertOk(ValidateInto(c, badVal, ValidateOptions.Default(), errs)), "invalid ValidateInto")
+	t.Assert(errs.Len() >= 4, "expected all errors appended after prefix")
+	t.Equal(errs[0].instancePath, "/pre")
+
+	// Deep nesting (> 32 levels) exercises overflowPath past PATH_STACK_CAP = 32 with exact RFC 6901 instancePath.
+	let deepSchema = MustCompile(
+		t,
+		##"{"$defs":{"n":{"type":"object","properties":{"c":{"$ref":"#/$defs/n"},"v":{"type":"integer","minimum":1}}}},"$ref":"#/$defs/n"}"##,
+	)
+	let sb = StringBuilder.New()
+	let expPath = StringBuilder.New()
+	var d = 0
+	for d < 36 {
+		sb.Append(#"{"c":"#)
+		expPath.Append("/c")
+		d += 1
+	}
+	sb.Append(#"{"v":0}"#)
+	expPath.Append("/v")
+	d = 0
+	for d < 36 {
+		sb.Append("}")
+		d += 1
+	}
+	let deepRes = t.AssertOk(ValidateJson(deepSchema, sb.Build()))
+	t.Assert(!deepRes.valid, "deep invalid value must fail")
+	t.Equal(deepRes.errors.Len(), 1)
+	t.Equal(deepRes.errors[0].instancePath, expPath.Build())
+}
+
+@Test
+fun TestBitParallelFastRegexUniqueItemsAndSimdCodePoints(t: ^testing.Test) {
+	// FastRegex bit-parallel differential tests across fixed-len, self-loop, optional epsilon chains, and non-ASCII.
+	let pats: List[String] = [
+		"^[0-9]{5}$",
+		"^[A-Za-z][A-Za-z ]*$",
+		"^a?b?c?d$",
+		"^[a-z]{2,4}-[0-9]+$",
+	]
+	let samples: List[String] = [
+		"", "12345", "1234", "123456", "1234a", "Lin User", "1Bad", "d", "ad", "bcd", "abcd",
+		"abcde", "ab-1", "abcd-999", "a-1", "abcde-1", "中文12345",
+	]
+	for pat in pats {
+		let re = t.AssertOk(regex.Compile(pat))
+		match TryCompileFastRegex(pat) {
+			.None => t.Fail("expected FastRegex to compile: " + pat)
+			.Some(fr) => {
+				for s in samples {
+					t.Equal(fr.IsMatch(s), re.IsMatch(s))
+				}
+			}
+		}
+	}
+
+	// uniqueItems across homogeneous strings (>16), homogeneous ints (>16), mixed 1 vs 1.0, and object key order.
+	let uSchema = MustCompile(t, #"{"type":"array","uniqueItems":true}"#)
+	t.Assert(
+		t.AssertOk(IsValidJson(uSchema, #"["a","b","c","d","e","f","g","h","i","j","k"]"#)),
+		"11 unique strings must pass",
+	)
+	t.Assert(
+		!t.AssertOk(IsValidJson(uSchema, #"["a","b","c","d","e","f","g","h","i","j","a"]"#)),
+		"duplicate in 11 strings must fail",
+	)
+	t.Assert(t.AssertOk(IsValidJson(uSchema, "[1,2,3,4,5,6,7,8,9,10,11]")), "11 unique ints must pass")
+	t.Assert(!t.AssertOk(IsValidJson(uSchema, "[1,2,3,4,5,6,7,8,9,10,5]")), "duplicate in 11 ints must fail")
+	t.Assert(!t.AssertOk(IsValidJson(uSchema, "[1,2,3,4,5,6,7,8,9,1.0]")), "mixed int 1 and float 1.0 must collide")
+	t.Assert(
+		!t.AssertOk(IsValidJson(uSchema, #"[{"a":1,"b":2},{"c":3},{"d":4},{"e":5},{"f":6},{"g":7},{"h":8},{"i":9},{"b":2,"a":1}]"#)),
+		"objects with reordered keys must hash equally and fail uniqueItems",
+	)
+
+	// SIMD CountCodePoints across 16-byte boundaries & multi-byte UTF-8.
+	t.Equal(CountCodePoints(""), 0)
+	t.Equal(CountCodePoints("0123456789abcde"), 15)
+	t.Equal(CountCodePoints("0123456789abcdef"), 16)
+	t.Equal(CountCodePoints("0123456789abcdefg"), 17)
+	t.Equal(CountCodePoints("0123456789abcdef你好世界0123456789abcdef"), 36)
+}

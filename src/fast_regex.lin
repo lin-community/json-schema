@@ -73,11 +73,16 @@ struct FastState {
 	optional: Bool = false
 }
 
-/// Precompiled zero-allocation anchored ASCII regex.
+/// Precompiled zero-allocation anchored ASCII regex with 128-entry bit-parallel transition table.
 pub struct FastRegex {
 	states: List[FastState]
 	isFixedLen: Bool
 	minLen: I64
+	charMasks: List[U64] = []
+	selfLoopMask: U64 = 0u64
+	optMask: U64 = 0u64
+	initMask: U64 = 1u64
+	acceptBit: U64 = 1u64
 }
 
 @NoGC
@@ -363,40 +368,84 @@ pub fun TryCompileFastRegex(pat: String) -> ?FastRegex {
 	if states.Len() == 0 {
 		return .None
 	}
-	.Some(FastRegex{ states: states; isFixedLen: isFixed; minLen: minLen })
-}
-
-@NoGC
-fun FastStateMatchesByte(lo: U64, hi: U64, b: U8) -> Bool {
-	if b < 64u8 {
-		return (lo & (1u64 << (b as U64))) != 0u64
+	let sLen = states.Len()
+	let charMasks = List[U64].WithCapacity(128)
+	var bInit: I64 = 0
+	for bInit < 128 {
+		charMasks.Push(0u64)
+		bInit += 1
 	}
-	if b < 128u8 {
-		return (hi & (1u64 << ((b - 64u8) as U64))) != 0u64
+	var selfLoopMask = 0u64
+	var optMask = 0u64
+	var si: I64 = 0
+	for si < sLen {
+		let st = states[si]
+		let bit = 1u64 << (si as U64)
+		if st.selfLoop {
+			selfLoopMask = selfLoopMask | bit
+		}
+		if st.optional {
+			optMask = optMask | bit
+		}
+		var b: I64 = 0
+		for b < 64 {
+			if (st.lo & (1u64 << (b as U64))) != 0u64 {
+				charMasks.Set(b, charMasks[b] | bit)
+			}
+			b += 1
+		}
+		for b < 128 {
+			if (st.hi & (1u64 << ((b - 64) as U64))) != 0u64 {
+				charMasks.Set(b, charMasks[b] | bit)
+			}
+			b += 1
+		}
+		si += 1
 	}
-	false
+	var initMask = 1u64
+	var ec: I64 = 0
+	for ec < sLen && states[ec].optional {
+		initMask = initMask | (1u64 << ((ec + 1) as U64))
+		ec += 1
+	}
+	let acceptBit = 1u64 << (sLen as U64)
+	.Some(FastRegex{
+		states: states
+		isFixedLen: isFixed
+		minLen: minLen
+		charMasks: charMasks
+		selfLoopMask: selfLoopMask
+		optMask: optMask
+		initMask: initMask
+		acceptBit: acceptBit
+	})
 }
 
 def FastRegex {
-	/// Returns `true` iff `s` matches the anchored pattern completely (zero allocation, `@NoGC`).
+	/// Returns `true` iff `s` matches the anchored pattern completely (zero allocation, `@NoGC`, O(n) bit-parallel).
 	@NoGC
 	pub fun IsMatch(self, s: String) -> Bool {
 		let n = s.Len()
 		if n < self.minLen {
 			return false
 		}
-		let sLen = self.states.Len()
+		let cmSl = self.charMasks.AsSlice()
+		if cmSl.Len() < 128 {
+			return false
+		}
 		if self.isFixedLen {
 			if n != self.minLen {
 				return false
 			}
-			fixed (s) {
+			fixed (s, cmSl) {
+				// SAFETY: `s` is pinned for `n` readable bytes and `cmSl` has 128 entries guarded by `b < 128u8`.
 				unsafe {
 					let sp = s.AsPtr()
+					let cmp = cmSl.AsPtr()
 					var i: I64 = 0
-					for i < sLen {
-						let st = self.states[i]
-						if !FastStateMatchesByte(st.lo, st.hi, *(sp + i)) {
+					for i < n {
+						let b = *(sp + i)
+						if b >= 128u8 || (*(cmp + b as I64) & (1u64 << (i as U64))) == 0u64 {
 							return false
 						}
 						i += 1
@@ -406,54 +455,52 @@ def FastRegex {
 			return true
 		}
 
-		// Exact NFA bitset simulation handles arbitrary overlaps in O(n * sLen) time, 0 allocs.
-		let acceptBit = 1u64 << (sLen as U64)
-		var stateMask = 1u64
-		// Epsilon closure from start state 0.
-		var ec: I64 = 0
-		for ec < sLen && self.states[ec].optional {
-			stateMask = stateMask | (1u64 << ((ec + 1) as U64))
-			ec += 1
-		}
-		fixed (s) {
+		let acceptBit = self.acceptBit
+		let selfLoopMask = self.selfLoopMask
+		let optMask = self.optMask
+		var stateMask = self.initMask
+		fixed (s, cmSl) {
+			// SAFETY: `s` is pinned for `n` readable bytes and `cmSl` has 128 entries guarded by `b < 128u8`.
 			unsafe {
 				let sp = s.AsPtr()
+				let cmp = cmSl.AsPtr()
 				var pos: I64 = 0
-				for pos < n {
-					let b = *(sp + pos)
-					if b >= 128u8 {
-						return false
+				if optMask == 0u64 {
+					for pos < n {
+						let b = *(sp + pos)
+						if b >= 128u8 {
+							return false
+						}
+						let matched = stateMask & *(cmp + b as I64)
+						if matched == 0u64 {
+							return false
+						}
+						stateMask = (matched & selfLoopMask) | (matched << 1u64)
+						pos += 1
 					}
-					var nextMask = 0u64
-					var active = stateMask & ~acceptBit
-					var si: I64 = 0
-					for active != 0u64 {
-						if (active & 1u64) != 0u64 {
-							let st = self.states[si]
-							if FastStateMatchesByte(st.lo, st.hi, b) {
-								if st.selfLoop {
-									nextMask = nextMask | (1u64 << (si as U64))
-								}
-								nextMask = nextMask | (1u64 << ((si + 1) as U64))
+				} else {
+					for pos < n {
+						let b = *(sp + pos)
+						if b >= 128u8 {
+							return false
+						}
+						let matched = stateMask & *(cmp + b as I64)
+						if matched == 0u64 {
+							return false
+						}
+						var nextMask = (matched & selfLoopMask) | (matched << 1u64)
+						var eps = nextMask & optMask
+						for eps != 0u64 {
+							let add = (eps << 1u64) & ~nextMask
+							if add == 0u64 {
+								break
 							}
+							nextMask = nextMask | add
+							eps = add & optMask
 						}
-						active = active >> 1u64
-						si += 1
+						stateMask = nextMask
+						pos += 1
 					}
-					if nextMask == 0u64 {
-						return false
-					}
-					// Expand epsilon transitions for newly activated optional states.
-					var ei: I64 = 0
-					for ei < sLen {
-						let bit = 1u64 << (ei as U64)
-						if (nextMask & bit) != 0u64 && self.states[ei].optional {
-							nextMask = nextMask | (bit << 1u64)
-						}
-						ei += 1
-					}
-					stateMask = nextMask
-					pos += 1
 				}
 			}
 		}

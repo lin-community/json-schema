@@ -1,8 +1,10 @@
 //! Value matching predicates and keyword validation checks for the Draft 2020-12 engine.
 
 import core.math
+import core.simd as simd
 import std.json
 
+@Inline
 @NoGC
 fun ValueMatchesType(mask: U32, value: json.Value) -> Bool {
 	match value {
@@ -11,7 +13,7 @@ fun ValueMatchesType(mask: U32, value: json.Value) -> Bool {
 		.Obj(_) => (mask & 4u32) != 0u32
 		.Arr(_) => (mask & 8u32) != 0u32
 		.Str(_) => (mask & 64u32) != 0u32
-		.Int(_) => (mask & 16u32) != 0u32 || (mask & 32u32) != 0u32
+		.Int(_) => (mask & 48u32) != 0u32
 		.Float(f) => {
 			if (mask & 16u32) != 0u32 {
 				return true
@@ -91,10 +93,10 @@ fun CmpNumberToBound(isInt: Bool, iv: I64, fv: F64, boundIsInt: Bool, boundInt: 
 }
 
 @NoGC
-fun IsMultipleOfValue(isInt: Bool, iv: I64, fv: F64, node: SchemaNode) -> Bool {
-	if node.multipleOfIsInt {
+fun IsMultipleOfRule(isInt: Bool, iv: I64, fv: F64, nr: NumRule) -> Bool {
+	if nr.multipleOfIsInt {
 		if isInt {
-			let m = node.multipleOfInt
+			let m = nr.multipleOfInt
 			if m <= 0 {
 				return false
 			}
@@ -103,7 +105,7 @@ fun IsMultipleOfValue(isInt: Bool, iv: I64, fv: F64, node: SchemaNode) -> Bool {
 		if !math.IsFinite(fv) || math.Trunc(fv) != fv {
 			return false
 		}
-		let m = node.multipleOfF
+		let m = nr.multipleOfF
 		if !(m > 0.0) {
 			return false
 		}
@@ -120,7 +122,7 @@ fun IsMultipleOfValue(isInt: Bool, iv: I64, fv: F64, node: SchemaNode) -> Bool {
 		let nearest = math.Round(q)
 		return math.Abs(q - nearest) <= 1e-12 * math.Abs(q)
 	}
-	let m = node.multipleOfF
+	let m = nr.multipleOfF
 	if !(m > 0.0) {
 		return false
 	}
@@ -142,41 +144,68 @@ fun IsMultipleOfValue(isInt: Bool, iv: I64, fv: F64, node: SchemaNode) -> Bool {
 	math.Abs(q - nearest) <= 1e-12 * math.Abs(q)
 }
 
+/// Fast `@NoGC` UTF-8 codepoint counter with scalar short-string path and 16-byte SIMD ASCII fast path.
 @NoGC
 fun CountCodePoints(s: String) -> I64 {
-	let bytes = s.Bytes()
+	let n = s.Len()
+	if n == 0 {
+		return 0
+	}
 	var count: I64 = 0
-	var i = 0
-	for i < bytes.Len() {
-		let b = bytes[i]
-		if (b & 0xC0u8) != 0x80u8 {
-			count += 1
+	fixed (s) {
+		// SAFETY: `s` is pinned for `n` readable bytes; SIMD loop checks `n - i >= 16`.
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			if n >= 16 {
+				let hiMask = simd.U8x16.Splat(0x80u8)
+				let zero = simd.U8x16.Zero()
+				for n - i >= 16 {
+					let v = simd.U8x16.Load(sp + i)
+					if v.BitAnd(hiMask).EqMask(zero) == 0xFFFFu32 {
+						count += 16
+					} else {
+						var k = 0
+						for k < 16 {
+							if (*(sp + i + k) & 0xC0u8) != 0x80u8 {
+								count += 1
+							}
+							k += 1
+						}
+					}
+					i += 16
+				}
+			}
+			for i < n {
+				if (*(sp + i) & 0xC0u8) != 0x80u8 {
+					count += 1
+				}
+				i += 1
+			}
 		}
-		i += 1
 	}
 	count
 }
 
-fun HasDuplicateItems(items: List[json.Value]) -> Bool {
-	let buckets: Map[U64, List[I64]] = [:]
+fun HasDuplicateItemsGeneral(items: List[json.Value]) -> Bool {
+	let n = items.Len()
+	let buckets = Map[U64, List[I64]].WithCapacity(n)
 	var i = 0
-	for i < items.Len() {
+	for i < n {
 		let h = JsonValueHash(items[i])
 		match buckets.Get(h) {
 			.Some(indices) => {
-				let idxs = indices
 				var j = 0
-				for j < idxs.Len() {
-					if JsonDeepEqual(items[idxs[j]], items[i]) {
+				for j < indices.Len() {
+					if JsonDeepEqual(items[indices[j]], items[i]) {
 						return true
 					}
 					j += 1
 				}
-				idxs.Push(i)
-				buckets.Set(h, idxs)
+				indices.Push(i)
 			}
 			.None => {
-				let fresh: List[I64] = []
+				let fresh = List[I64].WithCapacity(2)
 				fresh.Push(i)
 				buckets.Set(h, fresh)
 			}
@@ -186,14 +215,87 @@ fun HasDuplicateItems(items: List[json.Value]) -> Bool {
 	false
 }
 
-fun FindPropertyNode(n: SchemaNode, key: String) -> I32 {
+fun HasDuplicateItems(items: List[json.Value]) -> Bool {
+	let n = items.Len()
+	if n <= 1 {
+		return false
+	}
+	// Zero-allocation pairwise check for small arrays (<= 8 elements).
+	if n <= 8 {
+		var i = 0
+		for i < n {
+			var j = i + 1
+			for j < n {
+				if JsonDeepEqual(items[i], items[j]) {
+					return true
+				}
+				j += 1
+			}
+			i += 1
+		}
+		return false
+	}
+	// Fast path for homogeneous string arrays (common for `tags`, `ids`, `scopes`).
+	if let .Str(firstStr) = items[0] {
+		let seen = Map[String, Bool].WithCapacity(n)
+		seen.Set(firstStr, true)
+		var i = 1
+		var allStrings = true
+		for i < n {
+			match items[i] {
+				.Str(s) => {
+					if seen.Has(s) {
+						return true
+					}
+					seen.Set(s, true)
+				}
+				_ => {
+					allStrings = false
+					break
+				}
+			}
+			i += 1
+		}
+		if allStrings {
+			return false
+		}
+	}
+	// Fast path for homogeneous integer arrays (common for `ids`).
+	if let .Int(firstInt) = items[0] {
+		let seen = Map[I64, Bool].WithCapacity(n)
+		seen.Set(firstInt, true)
+		var i = 1
+		var allInts = true
+		for i < n {
+			match items[i] {
+				.Int(v) => {
+					if seen.Has(v) {
+						return true
+					}
+					seen.Set(v, true)
+				}
+				_ => {
+					allInts = false
+					break
+				}
+			}
+			i += 1
+		}
+		if allInts {
+			return false
+		}
+	}
+	HasDuplicateItemsGeneral(items)
+}
+
+fun FindPropInSorted(props: List[PropEntry], key: String) -> I32 {
 	var lo: I64 = 0
-	var hi: I64 = n.properties.Len() - 1
+	var hi: I64 = props.Len() - 1
 	for lo <= hi {
 		let mid = lo + (hi - lo) / 2
-		let pk = n.properties[mid].key
+		let pk = props[mid].key
 		if pk == key {
-			return n.properties[mid].node
+			return props[mid].node
 		}
 		if pk < key {
 			lo = mid + 1
@@ -205,88 +307,101 @@ fun FindPropertyNode(n: SchemaNode, key: String) -> I32 {
 }
 
 def Eval {
-	fun CheckNumbers(var self, node: SchemaNode, value: json.Value, loc: String) -> Bool {
-		var isNum = false
-		var isInt = false
-		var iv: I64 = 0
-		var fv: F64 = 0.0
-		match value {
-			.Int(i) => {
-				isNum = true
-				isInt = true
-				iv = i
-				fv = i as F64
+	fun CheckIntNumber(var self, nodeId: I32, numIdx: I32, iv: I64) -> Bool {
+		let nr = self.numRules[numIdx as I64]
+		if nr.simpleIntRange {
+			var valid = true
+			if nr.hasMinimum && iv < nr.minimumInt {
+				self.AddNodeError(nodeId, "/minimum", "minimum", "number is less than minimum")
+				valid = false
+				if self.halted || (self.failFast && self.suppress > 0) {
+					return false
+				}
 			}
-			.Float(f) => {
-				isNum = true
-				isInt = false
-				fv = f
+			if nr.hasMaximum && iv > nr.maximumInt {
+				self.AddNodeError(nodeId, "/maximum", "maximum", "number is greater than maximum")
+				valid = false
+				if self.halted || (self.failFast && self.suppress > 0) {
+					return false
+				}
 			}
-			_ => {}
+			return valid
 		}
-		if !isNum {
-			return true
-		}
+		self.CheckNumberFull(nodeId, nr, true, iv, iv as F64)
+	}
+
+	fun CheckFloatNumber(var self, nodeId: I32, numIdx: I32, fv: F64) -> Bool {
+		let nr = self.numRules[numIdx as I64]
+		self.CheckNumberFull(nodeId, nr, false, 0, fv)
+	}
+
+	fun CheckNumberFull(var self, nodeId: I32, nr: NumRule, isInt: Bool, iv: I64, fv: F64) -> Bool {
 		var valid = true
-		if node.hasMinimum {
-			if CmpNumberToBound(isInt, iv, fv, node.minimumIsInt, node.minimumInt, node.minimumF) < 0 {
-				self.AddError(loc + "/minimum", "minimum", "number is less than minimum")
+		if nr.hasMinimum {
+			if CmpNumberToBound(isInt, iv, fv, nr.minimumIsInt, nr.minimumInt, nr.minimumF) < 0 {
+				self.AddNodeError(nodeId, "/minimum", "minimum", "number is less than minimum")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		if node.hasMaximum {
-			if CmpNumberToBound(isInt, iv, fv, node.maximumIsInt, node.maximumInt, node.maximumF) > 0 {
-				self.AddError(loc + "/maximum", "maximum", "number is greater than maximum")
+		if nr.hasMaximum {
+			if CmpNumberToBound(isInt, iv, fv, nr.maximumIsInt, nr.maximumInt, nr.maximumF) > 0 {
+				self.AddNodeError(nodeId, "/maximum", "maximum", "number is greater than maximum")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		if node.hasExclusiveMinimum {
+		if nr.hasExclusiveMinimum {
 			if CmpNumberToBound(
 					isInt,
 					iv,
 					fv,
-					node.exclusiveMinimumIsInt,
-					node.exclusiveMinimumInt,
-					node.exclusiveMinimumF,
+					nr.exclusiveMinimumIsInt,
+					nr.exclusiveMinimumInt,
+					nr.exclusiveMinimumF,
 				) <= 0 {
-				self.AddError(
-					loc + "/exclusiveMinimum",
+				self.AddNodeError(
+					nodeId,
+					"/exclusiveMinimum",
 					"exclusiveMinimum",
 					"number is not greater than exclusiveMinimum",
 				)
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		if node.hasExclusiveMaximum {
+		if nr.hasExclusiveMaximum {
 			if CmpNumberToBound(
 					isInt,
 					iv,
 					fv,
-					node.exclusiveMaximumIsInt,
-					node.exclusiveMaximumInt,
-					node.exclusiveMaximumF,
+					nr.exclusiveMaximumIsInt,
+					nr.exclusiveMaximumInt,
+					nr.exclusiveMaximumF,
 				) >= 0 {
-				self.AddError(loc + "/exclusiveMaximum", "exclusiveMaximum", "number is not less than exclusiveMaximum")
+				self.AddNodeError(
+					nodeId,
+					"/exclusiveMaximum",
+					"exclusiveMaximum",
+					"number is not less than exclusiveMaximum",
+				)
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		if node.hasMultipleOf {
-			if !IsMultipleOfValue(isInt, iv, fv, node) {
-				self.AddError(loc + "/multipleOf", "multipleOf", "number is not a multiple of multipleOf")
+		if nr.hasMultipleOf {
+			if !IsMultipleOfRule(isInt, iv, fv, nr) {
+				self.AddNodeError(nodeId, "/multipleOf", "multipleOf", "number is not a multiple of multipleOf")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
@@ -294,27 +409,40 @@ def Eval {
 		valid
 	}
 
-	fun CheckString(var self, node: SchemaNode, s: String, loc: String) -> Bool {
+	fun CheckString(var self, nodeId: I32, strIdx: I32, s: String) -> Bool {
+		let sr = self.strRules[strIdx as I64]
 		var valid = true
-		if node.minLength >= 0 || node.maxLength >= 0 {
-			let cp = CountCodePoints(s)
-			if node.minLength >= 0 && cp < node.minLength {
-				self.AddError(loc + "/minLength", "minLength", "string is shorter than minLength")
+		if sr.minLength >= 0 || sr.maxLength >= 0 {
+			let byteLen = s.Len()
+			// Fast short-circuit: code point count is always <= byteLen.
+			if sr.minLength >= 0 && byteLen < sr.minLength {
+				self.AddNodeError(nodeId, "/minLength", "minLength", "string is shorter than minLength")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
-			}
-			if node.maxLength >= 0 && cp > node.maxLength {
-				self.AddError(loc + "/maxLength", "maxLength", "string is longer than maxLength")
-				valid = false
-				if self.halted {
-					return false
+			} else if sr.minLength < 0 && sr.maxLength >= 0 && byteLen <= sr.maxLength {
+				// Guaranteed valid without scanning code points.
+			} else {
+				let cp = CountCodePoints(s)
+				if sr.minLength >= 0 && cp < sr.minLength {
+					self.AddNodeError(nodeId, "/minLength", "minLength", "string is shorter than minLength")
+					valid = false
+					if self.halted || (self.failFast && self.suppress > 0) {
+						return false
+					}
+				}
+				if sr.maxLength >= 0 && cp > sr.maxLength {
+					self.AddNodeError(nodeId, "/maxLength", "maxLength", "string is longer than maxLength")
+					valid = false
+					if self.halted || (self.failFast && self.suppress > 0) {
+						return false
+					}
 				}
 			}
 		}
-		if node.patternIdx >= 0 {
-			let idx = node.patternIdx as I64
+		if sr.patternIdx >= 0 {
+			let idx = sr.patternIdx as I64
 			var matched = false
 			if idx >= 0 && idx < self.fastRegexes.Len() {
 				match self.fastRegexes[idx] {
@@ -331,21 +459,21 @@ def Eval {
 				matched = self.regexes[idx].IsMatch(s)
 			}
 			if !matched {
-				self.AddError(loc + "/pattern", "pattern", "string does not match pattern")
+				self.AddNodeError(nodeId, "/pattern", "pattern", "string does not match pattern")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
 		if self.assertFormat {
-			match node.formatKind {
+			match sr.formatKind {
 				.Unknown => {}
 				_ => {
-					if !ValidateFormat(node.formatKind, s) {
-						self.AddError(loc + "/format", "format", "string does not match format")
+					if !ValidateFormat(sr.formatKind, s) {
+						self.AddNodeError(nodeId, "/format", "format", "string does not match format")
 						valid = false
-						if self.halted {
+						if self.halted || (self.failFast && self.suppress > 0) {
 							return false
 						}
 					}
@@ -355,72 +483,71 @@ def Eval {
 		valid
 	}
 
-	fun CheckArray(var self, node: SchemaNode, items: List[json.Value], loc: String, depth: I64) -> Bool {
+	fun CheckArray(var self, nodeId: I32, arrIdx: I32, items: List[json.Value], depth: I64) -> Bool {
+		let ar = self.arrRules[arrIdx as I64]
 		var valid = true
 		let len = items.Len()
-		if node.minItems >= 0 && len < node.minItems {
-			self.AddError(loc + "/minItems", "minItems", "array has fewer items than minItems")
+		if ar.minItems >= 0 && len < ar.minItems {
+			self.AddNodeError(nodeId, "/minItems", "minItems", "array has fewer items than minItems")
 			valid = false
-			if self.halted {
+			if self.halted || (self.failFast && self.suppress > 0) {
 				return false
 			}
 		}
-		if node.maxItems >= 0 && len > node.maxItems {
-			self.AddError(loc + "/maxItems", "maxItems", "array has more items than maxItems")
+		if ar.maxItems >= 0 && len > ar.maxItems {
+			self.AddNodeError(nodeId, "/maxItems", "maxItems", "array has more items than maxItems")
 			valid = false
-			if self.halted {
+			if self.halted || (self.failFast && self.suppress > 0) {
 				return false
 			}
 		}
-		if node.uniqueItems {
+		if ar.uniqueItems {
 			if len > self.limits.maxUniqueItemsCheck {
 				self.limitHit = true
 				return false
 			}
 			if HasDuplicateItems(items) {
-				self.AddError(loc + "/uniqueItems", "uniqueItems", "array items are not unique")
+				self.AddNodeError(nodeId, "/uniqueItems", "uniqueItems", "array items are not unique")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
 		}
-		let prefixLen = node.prefixItems.Len()
-		var i = 0
-		for i < len {
-			if self.halted {
-				return false
-			}
-			if self.limitHit {
-				return false
-			}
-			if i < prefixLen {
-				let childId = node.prefixItems[i]
-				let ok = self.EvalWithIndex(childId, items[i], i, depth + 1)
-				if !ok {
-					valid = false
-					if self.halted {
-						return false
+		let prefixLen = ar.prefixItems.Len()
+		if prefixLen > 0 || ar.itemsNode >= 0 {
+			var i = 0
+			for i < len {
+				if self.halted || self.limitHit {
+					return false
+				}
+				if i < prefixLen {
+					let ok = self.EvalWithIndex(ar.prefixItems[i], items[i], i, depth + 1)
+					if !ok {
+						valid = false
+						if self.halted || (self.failFast && self.suppress > 0) {
+							return false
+						}
+					}
+				} else if ar.itemsNode >= 0 {
+					let ok = self.EvalWithIndex(ar.itemsNode, items[i], i, depth + 1)
+					if !ok {
+						valid = false
+						if self.halted || (self.failFast && self.suppress > 0) {
+							return false
+						}
 					}
 				}
-			} else if node.itemsNode >= 0 {
-				let ok = self.EvalWithIndex(node.itemsNode, items[i], i, depth + 1)
-				if !ok {
-					valid = false
-					if self.halted {
-						return false
-					}
-				}
+				i += 1
 			}
-			i += 1
 		}
-		if node.containsNode >= 0 {
-			let minC = if node.minContains < 0 {
+		if ar.containsNode >= 0 {
+			let minC = if ar.minContains < 0 {
 				1
 			} else {
-				node.minContains
+				ar.minContains
 			}
-			let maxC = node.maxContains
+			let maxC = ar.maxContains
 			if !(minC == 0 && maxC < 0) {
 				var count: I64 = 0
 				var ci = 0
@@ -431,22 +558,21 @@ def Eval {
 					if maxC >= 0 && count > maxC {
 						break
 					}
-					self.path.Push(PathSeg{ isIndex: true; index: ci; key: "" })
-					let matched = self.Probe(node.containsNode, items[ci], depth + 1, 0)
-					_ = self.path.Pop()
+					let matched = self.Probe(ar.containsNode, items[ci], depth + 1, 0)
 					if matched {
 						count += 1
 					}
 					ci += 1
 				}
 				if count < minC || (maxC >= 0 && count > maxC) {
-					self.AddError(
-						loc + "/contains",
+					self.AddNodeError(
+						nodeId,
+						"/contains",
 						"contains",
 						"array does not satisfy contains/minContains/maxContains",
 					)
 					valid = false
-					if self.halted {
+					if self.halted || (self.failFast && self.suppress > 0) {
 						return false
 					}
 				}
@@ -455,54 +581,95 @@ def Eval {
 		valid
 	}
 
-	fun CheckObject(var self, node: SchemaNode, m: Map[String, json.Value], loc: String, depth: I64) -> Bool {
+	fun CheckObject(var self, nodeId: I32, objIdx: I32, m: Map[String, json.Value], depth: I64) -> Bool {
+		let objIdx64 = objIdx as I64
+		let orule = self.objRules[objIdx64]
 		var valid = true
 		let n = m.Len()
-		if node.minProperties >= 0 && n < node.minProperties {
-			self.AddError(loc + "/minProperties", "minProperties", "object has fewer properties than minProperties")
+		if orule.minProperties >= 0 && n < orule.minProperties {
+			self.AddNodeError(
+				nodeId,
+				"/minProperties",
+				"minProperties",
+				"object has fewer properties than minProperties",
+			)
 			valid = false
-			if self.halted {
+			if self.halted || (self.failFast && self.suppress > 0) {
 				return false
 			}
 		}
-		if node.maxProperties >= 0 && n > node.maxProperties {
-			self.AddError(loc + "/maxProperties", "maxProperties", "object has more properties than maxProperties")
+		if orule.maxProperties >= 0 && n > orule.maxProperties {
+			self.AddNodeError(
+				nodeId,
+				"/maxProperties",
+				"maxProperties",
+				"object has more properties than maxProperties",
+			)
 			valid = false
-			if self.halted {
+			if self.halted || (self.failFast && self.suppress > 0) {
 				return false
 			}
 		}
-		var ri = 0
-		for ri < node.required.Len() {
-			let req = node.required[ri]
+		// Check required keys not listed in `properties`.
+		var eri = 0
+		for eri < orule.extraRequired.Len() {
+			let req = orule.extraRequired[eri]
 			if !m.Has(req) {
-				self.AddError(loc + "/required", "required", "missing required property '" + req + "'")
+				self.AddNodeError(nodeId, "/required", "required", "missing required property '" + req + "'")
 				valid = false
-				if self.halted {
+				if self.halted || (self.failFast && self.suppress > 0) {
 					return false
 				}
 			}
-			ri += 1
+			eri += 1
 		}
-		if node.patternProps.Len() == 0 && node.propertyNamesNode < 0 && !self.failFast {
-			// Schema-driven property validation avoids materializing Map.Keys() on the common closed-object path.
+
+		if orule.patternProps.Len() == 0 && orule.propertyNamesNode < 0 {
+			// Fused schema-driven path (works for BOTH `failFast=false` AND `failFast=true`!):
+			// ONE `m.Get(pe.key)` checks both `required` presence AND validates the property schema!
 			var matchedCount: I64 = 0
 			var pi = 0
-			for pi < node.properties.Len() {
-				if self.halted {
+			let reqLen = orule.reqProps.Len()
+			for pi < reqLen {
+				if self.halted || self.limitHit {
 					return false
 				}
-				if self.limitHit {
-					return false
-				}
-				let pe = node.properties[pi]
+				let pe = orule.reqProps[pi]
 				match m.Get(pe.key) {
 					.Some(val) => {
 						matchedCount += 1
-						let ok = self.EvalWithKey(pe.node, val, pe.key, depth + 1)
+						let ok = self.EvalWithReqProp(pe.node, val, objIdx64, pi, depth + 1)
 						if !ok {
 							valid = false
-							if self.halted {
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
+					}
+					.None => {
+						self.AddNodeError(nodeId, "/required", "required", "missing required property '" + pe.key + "'")
+						valid = false
+						if self.halted || (self.failFast && self.suppress > 0) {
+							return false
+						}
+					}
+				}
+				pi += 1
+			}
+			let optLen = orule.optProps.Len()
+			pi = 0
+			for pi < optLen {
+				if self.halted || self.limitHit {
+					return false
+				}
+				let pe = orule.optProps[pi]
+				match m.Get(pe.key) {
+					.Some(val) => {
+						matchedCount += 1
+						let ok = self.EvalWithOptProp(pe.node, val, objIdx64, pi, depth + 1)
+						if !ok {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
 								return false
 							}
 						}
@@ -511,26 +678,27 @@ def Eval {
 				}
 				pi += 1
 			}
-			if node.additionalPropsNode >= 0 && matchedCount < m.Len() {
+			if orule.additionalPropsNode >= 0 && matchedCount < n {
+				// O(1) reject for `additionalProperties: false` during boolean `IsValid` / `Probe`!
+				if orule.additionalAlwaysFail && (self.suppress > 0 || !self.trackPath) {
+					return false
+				}
 				let keys = m.Keys()
 				var ki = 0
 				for ki < keys.Len() {
-					if self.halted {
-						return false
-					}
-					if self.limitHit {
+					if self.halted || self.limitHit {
 						return false
 					}
 					let key = keys[ki]
-					if FindPropertyNode(node, key) < 0 {
+					if FindPropInSorted(orule.allPropsSorted, key) < 0 {
 						let val = match m.Get(key) {
 							.Some(v) => v
 							.None => json.Value.Null
 						}
-						let ok = self.EvalWithKey(node.additionalPropsNode, val, key, depth + 1)
+						let ok = self.EvalWithKey(orule.additionalPropsNode, val, key, depth + 1)
 						if !ok {
 							valid = false
-							if self.halted {
+							if self.halted || (self.failFast && self.suppress > 0) {
 								return false
 							}
 						}
@@ -539,13 +707,23 @@ def Eval {
 				}
 			}
 		} else {
+			// General path when `patternProperties` or `propertyNames` is present.
+			var rpi = 0
+			for rpi < orule.reqProps.Len() {
+				let req = orule.reqProps[rpi].key
+				if !m.Has(req) {
+					self.AddNodeError(nodeId, "/required", "required", "missing required property '" + req + "'")
+					valid = false
+					if self.halted || (self.failFast && self.suppress > 0) {
+						return false
+					}
+				}
+				rpi += 1
+			}
 			let keys = m.Keys()
 			var ki = 0
 			for ki < keys.Len() {
-				if self.halted {
-					return false
-				}
-				if self.limitHit {
+				if self.halted || self.limitHit {
 					return false
 				}
 				let key = keys[ki]
@@ -554,22 +732,22 @@ def Eval {
 					.None => json.Value.Null
 				}
 				var matched = false
-				if node.properties.Len() > 0 {
-					let propNode = FindPropertyNode(node, key)
+				if orule.allPropsSorted.Len() > 0 {
+					let propNode = FindPropInSorted(orule.allPropsSorted, key)
 					if propNode >= 0 {
 						matched = true
 						let ok = self.EvalWithKey(propNode, val, key, depth + 1)
 						if !ok {
 							valid = false
-							if self.halted {
+							if self.halted || (self.failFast && self.suppress > 0) {
 								return false
 							}
 						}
 					}
 				}
 				var ppi = 0
-				for ppi < node.patternProps.Len() {
-					let pp = node.patternProps[ppi]
+				for ppi < orule.patternProps.Len() {
+					let pp = orule.patternProps[ppi]
 					let ridx = pp.regexIdx as I64
 					var regexMatched = false
 					if ridx >= 0 && ridx < self.fastRegexes.Len() {
@@ -591,38 +769,35 @@ def Eval {
 						let ok = self.EvalWithKey(pp.node, val, key, depth + 1)
 						if !ok {
 							valid = false
-							if self.halted {
+							if self.halted || (self.failFast && self.suppress > 0) {
 								return false
 							}
 						}
 					}
 					ppi += 1
 				}
-				if !matched && node.additionalPropsNode >= 0 {
-					let ok = self.EvalWithKey(node.additionalPropsNode, val, key, depth + 1)
+				if !matched && orule.additionalPropsNode >= 0 {
+					let ok = self.EvalWithKey(orule.additionalPropsNode, val, key, depth + 1)
 					if !ok {
 						valid = false
-						if self.halted {
+						if self.halted || (self.failFast && self.suppress > 0) {
 							return false
 						}
 					}
 				}
 				ki += 1
 			}
-			if node.propertyNamesNode >= 0 {
+			if orule.propertyNamesNode >= 0 {
 				var pni = 0
 				for pni < keys.Len() {
-					if self.halted {
-						return false
-					}
-					if self.limitHit {
+					if self.halted || self.limitHit {
 						return false
 					}
 					let key = keys[pni]
-					let ok = self.EvalWithKey(node.propertyNamesNode, json.Value.Str(key), key, depth + 1)
+					let ok = self.EvalWithKey(orule.propertyNamesNode, json.Value.Str(key), key, depth + 1)
 					if !ok {
 						valid = false
-						if self.halted {
+						if self.halted || (self.failFast && self.suppress > 0) {
 							return false
 						}
 					}
@@ -630,21 +805,23 @@ def Eval {
 				}
 			}
 		}
+
 		var dri = 0
-		for dri < node.depRequired.Len() {
-			let dr = node.depRequired[dri]
+		for dri < orule.depRequired.Len() {
+			let dr = orule.depRequired[dri]
 			if m.Has(dr.key) {
 				var qi = 0
 				for qi < dr.required.Len() {
 					let need = dr.required[qi]
 					if !m.Has(need) {
-						self.AddError(
-							loc + "/dependentRequired",
+						self.AddNodeError(
+							nodeId,
+							"/dependentRequired",
 							"dependentRequired",
 							"property '" + dr.key + "' requires '" + need + "'",
 						)
 						valid = false
-						if self.halted {
+						if self.halted || (self.failFast && self.suppress > 0) {
 							return false
 						}
 					}
@@ -654,13 +831,13 @@ def Eval {
 			dri += 1
 		}
 		var dsi = 0
-		for dsi < node.depSchemas.Len() {
-			let ds = node.depSchemas[dsi]
+		for dsi < orule.depSchemas.Len() {
+			let ds = orule.depSchemas[dsi]
 			if m.Has(ds.key) {
 				let ok = self.EvalNode(ds.node, json.Value.Obj(m), depth + 1, 0)
 				if !ok {
 					valid = false
-					if self.halted {
+					if self.halted || (self.failFast && self.suppress > 0) {
 						return false
 					}
 				}

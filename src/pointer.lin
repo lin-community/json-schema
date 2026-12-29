@@ -1,7 +1,7 @@
 //! RFC 6901 JSON Pointer helpers, deep JSON equality, and deterministic value hashing.
 
 import core.math
-import std.hash
+import core.mem as mem
 import std.json
 
 fun IsDigitByte(b: U8) -> Bool {
@@ -23,9 +23,23 @@ fun HexVal(b: U8) -> I64 {
 
 /// Escapes one JSON Pointer reference token (`~` -> `~0`, `/` -> `~1`).
 pub fun EncodeToken(token: String) -> String {
-	let sb = StringBuilder.WithCapacity(token.Len() + 8)
+	let n = token.Len()
+	var needs = false
 	var i = 0
-	for i < token.Len() {
+	for i < n {
+		let b = token.ByteAt(i)
+		if b == b'~' || b == b'/' {
+			needs = true
+			break
+		}
+		i += 1
+	}
+	if !needs {
+		return token
+	}
+	let sb = StringBuilder.WithCapacity(n + 8)
+	i = 0
+	for i < n {
 		let b = token.ByteAt(i)
 		if b == b'~' {
 			sb.Append("~0")
@@ -41,22 +55,35 @@ pub fun EncodeToken(token: String) -> String {
 
 /// Decodes one JSON Pointer reference token, rejecting malformed `~` escapes.
 pub fun DecodeToken(token: String) -> String ! SchemaError {
-	let sb = StringBuilder.WithCapacity(token.Len())
+	let n = token.Len()
+	var hasTilde = false
 	var i = 0
-	for i < token.Len() {
+	for i < n {
+		if token.ByteAt(i) == b'~' {
+			hasTilde = true
+			break
+		}
+		i += 1
+	}
+	if !hasTilde {
+		return .Ok(token)
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	i = 0
+	for i < n {
 		let b = token.ByteAt(i)
 		if b == b'~' {
-			if i + 1 >= token.Len() {
+			if i + 1 >= n {
 				return .Err(SchemaError{
 					kind: .InvalidSchema
 					message: "truncated '~' escape in JSON Pointer token"
 				})
 			}
-			let n = token.ByteAt(i + 1)
-			if n == b'0' {
+			let nxt = token.ByteAt(i + 1)
+			if nxt == b'0' {
 				sb.AppendByte(b'~')
 				i += 2
-			} else if n == b'1' {
+			} else if nxt == b'1' {
 				sb.AppendByte(b'/')
 				i += 2
 			} else {
@@ -343,25 +370,64 @@ pub fun JsonDeepEqual(a: json.Value, b: json.Value) -> Bool {
 	JsonDeepEqualDepth(a, b, 0)
 }
 
-fun AppendCanonicalValue(sb: StringBuilder, v: json.Value, depth: I64) {
-	if depth > MAX_DEEP_VALUE_DEPTH {
-		sb.Append("!;")
-		return
-	}
-	match v {
-		.Null => sb.Append("n;")
-		.Bool(b) => {
-			if b {
-				sb.Append("b1;")
-			} else {
-				sb.Append("b0;")
+const FNV64_OFFSET: U64 = 14695981039346656037u64
+const FNV64_PRIME: U64 = 1099511628211u64
+
+@Inline
+@NoGC
+fun FnvByte(h: U64, b: U8) -> U64 {
+	(h ^ (b as U64)) * FNV64_PRIME
+}
+
+@Inline
+@NoGC
+fun FnvU64(h: U64, v: U64) -> U64 {
+	var acc = h
+	acc = (acc ^ (v & 0xFFu64)) * FNV64_PRIME
+	acc = (acc ^ ((v >> 8u64) & 0xFFu64)) * FNV64_PRIME
+	acc = (acc ^ ((v >> 16u64) & 0xFFu64)) * FNV64_PRIME
+	acc = (acc ^ ((v >> 24u64) & 0xFFu64)) * FNV64_PRIME
+	acc = (acc ^ ((v >> 32u64) & 0xFFu64)) * FNV64_PRIME
+	acc = (acc ^ ((v >> 40u64) & 0xFFu64)) * FNV64_PRIME
+	acc = (acc ^ ((v >> 48u64) & 0xFFu64)) * FNV64_PRIME
+	(acc ^ ((v >> 56u64) & 0xFFu64)) * FNV64_PRIME
+}
+
+@NoGC
+fun FnvStr(h: U64, s: String) -> U64 {
+	let n = s.Len()
+	var acc = FnvU64(h, n as U64)
+	fixed (s) {
+		// SAFETY: `s` is pinned for `n` readable bytes; `i` stays in `[0, n)`.
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			for i < n {
+				acc = (acc ^ (*(sp + i) as U64)) * FNV64_PRIME
+				i += 1
 			}
 		}
-		.Int(i) => {
-			sb.Append("i")
-			sb.AppendI64(i)
-			sb.Append(";")
-		}
+	}
+	acc
+}
+
+@Inline
+@NoGC
+fun MixHash64(x: U64) -> U64 {
+	var z = x
+	z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+	z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+	z ^ (z >> 31u64)
+}
+
+fun HashJsonValueStep(h: U64, v: json.Value, depth: I64) -> U64 {
+	if depth > MAX_DEEP_VALUE_DEPTH {
+		return FnvByte(h, 0xFFu8)
+	}
+	match v {
+		.Null => FnvByte(h, 1u8)
+		.Bool(b) => FnvByte(h, if b { 3u8 } else { 2u8 })
+		.Int(i) => FnvU64(FnvByte(h, 4u8), i as U64)
 		.Float(f) => {
 			if math.IsFinite(f) && f == math.Trunc(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
 				let iv: I64 = if f == -9223372036854775808.0 {
@@ -369,62 +435,44 @@ fun AppendCanonicalValue(sb: StringBuilder, v: json.Value, depth: I64) {
 				} else {
 					f as I64
 				}
-				sb.Append("i")
-				sb.AppendI64(iv)
-				sb.Append(";")
-			} else {
-				sb.Append("f")
-				sb.AppendF64(f)
-				sb.Append(";")
+				return FnvU64(FnvByte(h, 4u8), iv as U64)
 			}
+			let norm = if f == 0.0 { 0.0 } else { f }
+			// SAFETY: `F64` and `U64` are both 8-byte plain value types; bit-reinterpretation is always valid.
+			let bits = unsafe mem.BitCast[U64, F64](norm)
+			FnvU64(FnvByte(h, 5u8), bits)
 		}
-		.Str(s) => {
-			sb.Append("s")
-			sb.AppendI64(s.Len())
-			sb.Append(":")
-			sb.Append(s)
-		}
+		.Str(s) => FnvStr(FnvByte(h, 6u8), s)
 		.Arr(items) => {
-			sb.Append("a")
-			sb.AppendI64(items.Len())
-			sb.Append("[")
+			var acc = FnvU64(FnvByte(h, 7u8), items.Len() as U64)
 			var i = 0
 			for i < items.Len() {
-				AppendCanonicalValue(sb, items[i], depth + 1)
+				acc = HashJsonValueStep(acc, items[i], depth + 1)
 				i += 1
 			}
-			sb.Append("]")
+			acc
 		}
 		.Obj(m) => {
 			let ks = m.Keys()
-			ks.Sort()
-			sb.Append("o")
-			sb.AppendI64(ks.Len())
-			sb.Append("{")
+			var acc = FnvU64(FnvByte(h, 8u8), ks.Len() as U64)
+			var mixSum = 0u64
 			var i = 0
 			for i < ks.Len() {
 				let k = ks[i]
-				sb.Append("k")
-				sb.AppendI64(k.Len())
-				sb.Append(":")
-				sb.Append(k)
 				let val = match m.Get(k) {
 					.Some(x) => x
 					.None => json.Value.Null
 				}
-				AppendCanonicalValue(sb, val, depth + 1)
+				let eh = HashJsonValueStep(FnvStr(FNV64_OFFSET, k), val, depth + 1)
+				mixSum = mixSum + MixHash64(eh)
 				i += 1
 			}
-			sb.Append("}")
+			FnvU64(acc, mixSum)
 		}
 	}
 }
 
 /// Deterministic 64-bit hash compatible with `JsonDeepEqual` (equal values hash equally).
 pub fun JsonValueHash(v: json.Value) -> U64 {
-	let sb = StringBuilder.WithCapacity(64)
-	AppendCanonicalValue(sb, v, 0)
-	let key = sb.Build()
-	let bytes = key.Bytes()
-	hash.Fnv1a64(bytes)
+	HashJsonValueStep(FNV64_OFFSET, v, 0)
 }

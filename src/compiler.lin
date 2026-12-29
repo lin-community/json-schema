@@ -251,6 +251,281 @@ def Compiler {
 	}
 }
 
+struct FastTables {
+	fastNodes: List[FastNode]
+	numRules: List[NumRule]
+	strRules: List[StrRule]
+	arrRules: List[ArrRule]
+	objRules: List[ObjRule]
+	combRules: List[CombRule]
+	strEnums: List[List[String]]
+}
+
+fun FindSortedPropIndex(props: List[PropEntry], key: String) -> I64 {
+	var lo: I64 = 0
+	var hi: I64 = props.Len() - 1
+	for lo <= hi {
+		let mid = lo + (hi - lo) / 2
+		let pk = props[mid].key
+		if pk == key {
+			return mid
+		}
+		if pk < key {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	-1
+}
+
+fun BuildFastTables(nodes: List[SchemaNode]) -> FastTables {
+	let n = nodes.Len()
+	let fastNodes = List[FastNode].WithCapacity(n)
+	let numRules: List[NumRule] = []
+	let strRules: List[StrRule] = []
+	let arrRules: List[ArrRule] = []
+	let objRules: List[ObjRule] = []
+	let combRules: List[CombRule] = []
+	let strEnums: List[List[String]] = []
+
+	var i = 0
+	for i < n {
+		let nd = nodes[i]
+		var flg = 0u32
+		if nd.alwaysFail {
+			flg = flg | FN_ALWAYS_FAIL
+		}
+		if nd.refNode >= 0 {
+			flg = flg | FN_HAS_REF
+		}
+		if nd.typeRestricted {
+			flg = flg | FN_TYPE_RESTRICTED
+		}
+		if nd.hasConst {
+			flg = flg | FN_HAS_CONST
+		}
+		var strEnumIdx: I32 = -1
+		if nd.hasEnum {
+			flg = flg | FN_HAS_ENUM
+			var allStr = nd.enumValues.Len() > 0
+			var ei = 0
+			for ei < nd.enumValues.Len() {
+				match nd.enumValues[ei] {
+					.Str(_) => {}
+					_ => {
+						allStr = false
+						break
+					}
+				}
+				ei += 1
+			}
+			if allStr {
+				let strs = List[String].WithCapacity(nd.enumValues.Len())
+				ei = 0
+				for ei < nd.enumValues.Len() {
+					if let .Str(s) = nd.enumValues[ei] {
+						strs.Push(s)
+					}
+					ei += 1
+				}
+				strEnumIdx = strEnums.Len() as I32
+				strEnums.Push(strs)
+				flg = flg | FN_HAS_STR_ENUM
+			}
+		}
+
+		var numIdx: I32 = -1
+		if nd.hasMinimum || nd.hasMaximum || nd.hasExclusiveMinimum || nd.hasExclusiveMaximum || nd.hasMultipleOf {
+			flg = flg | FN_HAS_NUM
+			numIdx = numRules.Len() as I32
+			let simple = (!nd.hasMinimum || nd.minimumIsInt) && (!nd.hasMaximum || nd.maximumIsInt) &&
+				!nd.hasExclusiveMinimum && !nd.hasExclusiveMaximum && !nd.hasMultipleOf
+			numRules.Push(NumRule{
+				simpleIntRange: simple
+				hasMinimum: nd.hasMinimum
+				minimumIsInt: nd.minimumIsInt
+				minimumInt: nd.minimumInt
+				minimumF: nd.minimumF
+				hasMaximum: nd.hasMaximum
+				maximumIsInt: nd.maximumIsInt
+				maximumInt: nd.maximumInt
+				maximumF: nd.maximumF
+				hasExclusiveMinimum: nd.hasExclusiveMinimum
+				exclusiveMinimumIsInt: nd.exclusiveMinimumIsInt
+				exclusiveMinimumInt: nd.exclusiveMinimumInt
+				exclusiveMinimumF: nd.exclusiveMinimumF
+				hasExclusiveMaximum: nd.hasExclusiveMaximum
+				exclusiveMaximumIsInt: nd.exclusiveMaximumIsInt
+				exclusiveMaximumInt: nd.exclusiveMaximumInt
+				exclusiveMaximumF: nd.exclusiveMaximumF
+				hasMultipleOf: nd.hasMultipleOf
+				multipleOfIsInt: nd.multipleOfIsInt
+				multipleOfInt: nd.multipleOfInt
+				multipleOfF: nd.multipleOfF
+			})
+		}
+
+		var strIdx: I32 = -1
+		let hasFmt = match nd.formatKind {
+			.Unknown => false
+			_ => true
+		}
+		if nd.minLength >= 0 || nd.maxLength >= 0 || nd.patternIdx >= 0 || hasFmt {
+			flg = flg | FN_HAS_STR
+			strIdx = strRules.Len() as I32
+			strRules.Push(StrRule{
+				minLength: nd.minLength
+				maxLength: nd.maxLength
+				patternIdx: nd.patternIdx
+				formatKind: nd.formatKind
+			})
+		}
+
+		var arrIdx: I32 = -1
+		if nd.minItems >= 0 || nd.maxItems >= 0 || nd.uniqueItems ||
+				nd.prefixItems.Len() > 0 || nd.itemsNode >= 0 || nd.containsNode >= 0 {
+			flg = flg | FN_HAS_ARR
+			arrIdx = arrRules.Len() as I32
+			arrRules.Push(ArrRule{
+				prefixItems: nd.prefixItems
+				itemsNode: nd.itemsNode
+				minItems: nd.minItems
+				maxItems: nd.maxItems
+				uniqueItems: nd.uniqueItems
+				containsNode: nd.containsNode
+				minContains: nd.minContains
+				maxContains: nd.maxContains
+			})
+		}
+
+		var objIdx: I32 = -1
+		if nd.minProperties >= 0 || nd.maxProperties >= 0 || nd.required.Len() > 0 ||
+				nd.properties.Len() > 0 || nd.patternProps.Len() > 0 ||
+				nd.additionalPropsNode >= 0 || nd.propertyNamesNode >= 0 ||
+				nd.depRequired.Len() > 0 || nd.depSchemas.Len() > 0 {
+			flg = flg | FN_HAS_OBJ
+			objIdx = objRules.Len() as I32
+			let pLen = nd.properties.Len()
+			let isPropReq = List[Bool].WithCapacity(pLen)
+			var pi = 0
+			for pi < pLen {
+				isPropReq.Push(false)
+				pi += 1
+			}
+			let extraReq: List[String] = []
+			var ri = 0
+			for ri < nd.required.Len() {
+				let rk = nd.required[ri]
+				let foundIdx = FindSortedPropIndex(nd.properties, rk)
+				if foundIdx >= 0 {
+					isPropReq.Set(foundIdx, true)
+				} else {
+					extraReq.Push(rk)
+				}
+				ri += 1
+			}
+			let reqProps: List[PropEntry] = []
+			let optProps: List[PropEntry] = []
+			// Order required properties by validation cost tier (cheap scalars -> regex/format strings -> nested/ref/combinator)
+			// while preserving deterministic alphabetical order within each tier for fast failFast/IsValid rejection.
+			var tier = 0
+			for tier < 3 {
+				pi = 0
+				for pi < pLen {
+					if isPropReq[pi] {
+						let pe = nd.properties[pi]
+						let childNd = nodes[pe.node as I64]
+						let isHeavy = childNd.refNode >= 0 || childNd.properties.Len() > 0 ||
+							childNd.patternProps.Len() > 0 || childNd.additionalPropsNode >= 0 ||
+							childNd.itemsNode >= 0 || childNd.prefixItems.Len() > 0 ||
+							childNd.allOf.Len() > 0 || childNd.anyOf.Len() > 0 ||
+							childNd.oneOf.Len() > 0 || childNd.notNode >= 0 || childNd.ifNode >= 0
+						let hasFmtChild = match childNd.formatKind {
+							.Unknown => false
+							_ => true
+						}
+						let isMid = !isHeavy && (childNd.patternIdx >= 0 || hasFmtChild)
+						let propTier = if isHeavy {
+							2
+						} else if isMid {
+							1
+						} else {
+							0
+						}
+						if propTier == tier {
+							reqProps.Push(pe)
+						}
+					}
+					pi += 1
+				}
+				tier += 1
+			}
+			pi = 0
+			for pi < pLen {
+				if !isPropReq[pi] {
+					optProps.Push(nd.properties[pi])
+				}
+				pi += 1
+			}
+			let addFail = nd.additionalPropsNode >= 0 && nd.additionalPropsNode as I64 < n &&
+				nodes[nd.additionalPropsNode as I64].alwaysFail
+			objRules.Push(ObjRule{
+				reqProps: reqProps
+				optProps: optProps
+				extraRequired: extraReq
+				allPropsSorted: nd.properties
+				additionalPropsNode: nd.additionalPropsNode
+				additionalAlwaysFail: addFail
+				minProperties: nd.minProperties
+				maxProperties: nd.maxProperties
+				propertyNamesNode: nd.propertyNamesNode
+				patternProps: nd.patternProps
+				depRequired: nd.depRequired
+				depSchemas: nd.depSchemas
+			})
+		}
+
+		var combIdx: I32 = -1
+		if nd.allOf.Len() > 0 || nd.anyOf.Len() > 0 || nd.oneOf.Len() > 0 || nd.notNode >= 0 || nd.ifNode >= 0 {
+			flg = flg | FN_HAS_COMB
+			combIdx = combRules.Len() as I32
+			combRules.Push(CombRule{
+				allOf: nd.allOf
+				anyOf: nd.anyOf
+				oneOf: nd.oneOf
+				notNode: nd.notNode
+				ifNode: nd.ifNode
+				thenNode: nd.thenNode
+				elseNode: nd.elseNode
+			})
+		}
+
+		fastNodes.Push(FastNode{
+			flags: flg
+			typeMask: nd.typeMask
+			refNode: nd.refNode
+			numIdx: numIdx
+			strIdx: strIdx
+			arrIdx: arrIdx
+			objIdx: objIdx
+			combIdx: combIdx
+			strEnumIdx: strEnumIdx
+		})
+		i += 1
+	}
+
+	FastTables{
+		fastNodes: fastNodes
+		numRules: numRules
+		strRules: strRules
+		arrRules: arrRules
+		objRules: objRules
+		combRules: combRules
+		strEnums: strEnums
+	}
+}
+
 fun CompileValueInternal(
 	schema: json.Value,
 	registry: SchemaRegistry,
@@ -282,10 +557,18 @@ fun CompileValueInternal(
 	}
 	let chain: List[String] = []
 	let rootId = try c.CompileAt(schema, "", "", 1, chain)
+	let ft = BuildFastTables(c.nodes)
 	.Ok(CompiledSchema{
 		nodes: c.nodes
 		regexes: c.regexes
 		fastRegexes: c.fastRegexes
+		fastNodes: ft.fastNodes
+		numRules: ft.numRules
+		strRules: ft.strRules
+		arrRules: ft.arrRules
+		objRules: ft.objRules
+		combRules: ft.combRules
+		strEnums: ft.strEnums
 		root: rootId
 		limits: limits
 	})

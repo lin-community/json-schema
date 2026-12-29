@@ -124,3 +124,62 @@ fun BenchValidateSmallObjectNoPattern(b: ^testing.Bench) {
 	let opts = ValidateOptions{ failFast: false }
 	b.Iter { => BenchKeepResult(b, compiled, value, opts) }
 }
+
+@Bench
+fun BenchIsValidSmallObject(b: ^testing.Bench) {
+	let compiled = match Compile(BENCH_SMALL_OBJECT_SCHEMA) {
+		.Ok(c) => c
+		.Err(_) => panic "bench schema failed to compile"
+	}
+	let value = match json.Parse(BENCH_VALID_OBJECT) {
+		.Ok(v) => v
+		.Err(_) => panic "bench instance failed to parse"
+	}
+	b.Iter { =>
+		match IsValid(compiled, value) {
+			.Ok(ok) => b.Keep(if ok { 1 } else { 0 })
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchIsValid1000ArrayItems(b: ^testing.Bench) {
+	let compiled = match Compile(#"{"type":"array","items":"# + BENCH_SMALL_OBJECT_SCHEMA + "}") {
+		.Ok(c) => c
+		.Err(_) => panic "bench array schema failed to compile"
+	}
+	let src = BenchBuildArrayJson(1000)
+	let value = match json.Parse(src) {
+		.Ok(v) => v
+		.Err(_) => panic "bench array instance failed to parse"
+	}
+	b.SetBytes(src.Len())
+	b.Iter { =>
+		match IsValid(compiled, value) {
+			.Ok(ok) => b.Keep(if ok { 1 } else { 0 })
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchValidateIntoSmallObject(b: ^testing.Bench) {
+	let compiled = match Compile(BENCH_SMALL_OBJECT_SCHEMA) {
+		.Ok(c) => c
+		.Err(_) => panic "bench schema failed to compile"
+	}
+	let value = match json.Parse(BENCH_VALID_OBJECT) {
+		.Ok(v) => v
+		.Err(_) => panic "bench instance failed to parse"
+	}
+	let opts = ValidateOptions{ failFast: false }
+	let errs = List[ValidationError].WithCapacity(8)
+	b.Iter { =>
+		errs.Clear()
+		match ValidateInto(compiled, value, opts, errs) {
+			.Ok(ok) => b.Keep(if ok { 1 } else { 0 })
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}

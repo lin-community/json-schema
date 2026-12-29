@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin **JSON Schema Draft 2020-12** compiler and validator with a Flat Arena, precompiled regex patterns, bounded error collection, and deterministic structured diagnostics.
 
-Requires Lin `>=0.22.0`. Dependencies: `lin-community/regex >=0.1.1`.
+Requires Lin `>=0.22.0-rc.1`. Dependencies: `lin-community/regex >=0.1.1`.
 
 ## Features
 
@@ -24,17 +24,29 @@ Requires Lin `>=0.22.0`. Dependencies: `lin-community/regex >=0.1.1`.
 - **Optional format assertions**: `email`, `uuid`, `date`, `date-time`, `uri`, `ipv4`, `ipv6` implemented in pure Lin with `@NoGC` hot paths; enabled with `assertFormat: true` (Draft 2020-12 default is annotation-only).
 - **Hard resource budgets**: `SchemaLimits` checked before JSON parse, node allocation, regex compilation, recursion, and quadratic `uniqueItems` work; duplicate JSON keys are rejected through strict `std.json`.
 
-## Recent Changes (`0.1.3`)
+## Recent Changes (`0.1.5`)
 
-- Added zero-allocation `@NoGC` `FastRegex` NFA bitset compiler (`src/fast_regex.lin`) for anchored ASCII character-class `pattern` / `patternProperties` expressions, falling back to `lin-community/regex` for general patterns.
-- Marked format and keyword validation hot paths `@NoGC`.
-- Migrated `std.json` aliases and updated package compatibility to Lin `>=0.22.0` with zero compiler warnings.
+- **Compact `FastNode` + Split Side-Tables**: Precomputes compact 36-byte `FastNode` entries plus split `NumRule`/`StrRule`/`ArrRule`/`ObjRule`/`CombRule` tables, fused `required` + `properties` lookups (cutting object hash lookups in half), cost-tier property ordering, and string-only `enum` fast paths (**2.15×–2.90×** faster validation).
+- **O(n) Bit-Parallel `FastRegex`**: Precomputes a 128-entry `U64` transition bitmask table per anchored ASCII pattern (4 CPU instructions per byte, zero inner state loop).
+- **Stack Path Tracking & Zero-Alloc APIs (`0 breaking`)**: Added `IsValid`, `IsValidWith`, `IsValidJson`, and `ValidateInto` (`0 B / 0 allocs` on valid instances), SIMD `CountCodePoints`, streaming zero-alloc FNV-1a `JsonValueHash`, and homogeneous string/int `uniqueItems` fast paths (**5.24×** faster `uniqueItems` on 200 items).
+
+## Benchmarks
+
+Apple Silicon (`aarch64-macos`), `Lin 0.22.0-rc.1` (`--opt speed`):
+
+| Workload | `json-schema 0.1.4` | `json-schema 0.1.5` | Speedup | Allocs (`0.1.5`) |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchValidateSmallObjectValid` | 2.8 us (`604 B / 3`) | **1.3 us** (`IsValid` **1.1 us**) | **2.15×** *(2.55× `IsValid`)* | `49 B / 1` (`0 B / 0` `IsValid`/`Into`) |
+| `BenchValidateFailFastInvalid` | 2.7 us (`1.2 KB / 10`) | **963.4 ns** | **2.80×** | `383 B / 5` |
+| `BenchValidate1000ArrayItems` | 2.5 ms (`48.6 MB/s`) | **1.1 ms** (`IsValid` **1.0 ms**, `115.7 MB/s`) | **2.27×** *(2.50× `IsValid`)* | **`0 B / 0`** |
+| `BenchValidateSmallObjectNoPattern` | 2.3 us (`610 B / 3`) | **1.1 us** | **2.09×** | `48 B / 1` |
+| `Validate` (`uniqueItems`, 200 strings) | 159.1 us | **30.4 us** | **5.24×** | — |
 
 ## Installation
 
 ```toml
 [dependencies]
-json_schema = { pkg = "lin-community/json-schema", version = "0.1.3" }
+json_schema = { pkg = "lin-community/json-schema", version = "0.1.5" }
 ```
 
 Or with the CLI: `lin add lin-community/json-schema --as json_schema`, then:
@@ -95,8 +107,12 @@ pub fun Main() {
   - `CompileWithRegistryAndLimits(schemaJson: String, registry: SchemaRegistry, limits: SchemaLimits) -> CompiledSchema ! SchemaError`
   - `CompileValueWithRegistry(schema: json.JsonValue, registry: SchemaRegistry) -> CompiledSchema ! SchemaError`
 - Validation:
-  - `Validate(compiled: CompiledSchema, value: json.JsonValue) -> ValidationResult ! SchemaError`
-  - `ValidateWith(compiled: CompiledSchema, value: json.JsonValue, opts: ValidateOptions) -> ValidationResult ! SchemaError`
+  - `Validate(compiled: CompiledSchema, value: json.Value) -> ValidationResult ! SchemaError`
+  - `ValidateWith(compiled: CompiledSchema, value: json.Value, opts: ValidateOptions) -> ValidationResult ! SchemaError`
+  - `ValidateInto(compiled: CompiledSchema, value: json.Value, opts: ValidateOptions, errors: List[ValidationError]) -> Bool ! SchemaError`
+  - `IsValid(compiled: CompiledSchema, value: json.Value) -> Bool ! SchemaError`
+  - `IsValidWith(compiled: CompiledSchema, value: json.Value, opts: ValidateOptions) -> Bool ! SchemaError`
+  - `IsValidJson(compiled: CompiledSchema, jsonText: String) -> Bool ! SchemaError`
   - `ValidateJson(compiled: CompiledSchema, jsonText: String) -> ValidationResult ! SchemaError`
   - `ValidateJsonWith(compiled: CompiledSchema, jsonText: String, opts: ValidateOptions) -> ValidationResult ! SchemaError`
   - `ValidateText(schemaJson: String, jsonText: String) -> ValidationResult ! SchemaError`

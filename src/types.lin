@@ -88,12 +88,111 @@ pub struct SchemaNode {
 	pub elseNode: I32 = -1
 }
 
-/// Immutable compiled schema: flat node arena plus precompiled regex patterns.
+// Bit flags for compact `FastNode.flags`.
+const FN_ALWAYS_FAIL: U32 = 1u32
+const FN_HAS_REF: U32 = 2u32
+const FN_TYPE_RESTRICTED: U32 = 4u32
+const FN_HAS_CONST: U32 = 8u32
+const FN_HAS_ENUM: U32 = 16u32
+const FN_HAS_STR_ENUM: U32 = 32u32
+const FN_HAS_NUM: U32 = 64u32
+const FN_HAS_STR: U32 = 128u32
+const FN_HAS_ARR: U32 = 256u32
+const FN_HAS_OBJ: U32 = 512u32
+const FN_HAS_COMB: U32 = 1024u32
+
+struct FastNode {
+	flags: U32 = 0u32
+	typeMask: U32 = 0u32
+	refNode: I32 = -1
+	numIdx: I32 = -1
+	strIdx: I32 = -1
+	arrIdx: I32 = -1
+	objIdx: I32 = -1
+	combIdx: I32 = -1
+	strEnumIdx: I32 = -1
+}
+
+struct NumRule {
+	simpleIntRange: Bool = false
+	hasMinimum: Bool = false
+	minimumIsInt: Bool = false
+	minimumInt: I64 = 0
+	minimumF: F64 = 0.0
+	hasMaximum: Bool = false
+	maximumIsInt: Bool = false
+	maximumInt: I64 = 0
+	maximumF: F64 = 0.0
+	hasExclusiveMinimum: Bool = false
+	exclusiveMinimumIsInt: Bool = false
+	exclusiveMinimumInt: I64 = 0
+	exclusiveMinimumF: F64 = 0.0
+	hasExclusiveMaximum: Bool = false
+	exclusiveMaximumIsInt: Bool = false
+	exclusiveMaximumInt: I64 = 0
+	exclusiveMaximumF: F64 = 0.0
+	hasMultipleOf: Bool = false
+	multipleOfIsInt: Bool = false
+	multipleOfInt: I64 = 1
+	multipleOfF: F64 = 1.0
+}
+
+struct StrRule {
+	minLength: I64 = -1
+	maxLength: I64 = -1
+	patternIdx: I32 = -1
+	formatKind: FormatKind = FormatKind.Unknown
+}
+
+struct ArrRule {
+	prefixItems: List[I32] = []
+	itemsNode: I32 = -1
+	minItems: I64 = -1
+	maxItems: I64 = -1
+	uniqueItems: Bool = false
+	containsNode: I32 = -1
+	minContains: I64 = 1
+	maxContains: I64 = -1
+}
+
+struct ObjRule {
+	reqProps: List[PropEntry] = []
+	optProps: List[PropEntry] = []
+	extraRequired: List[String] = []
+	allPropsSorted: List[PropEntry] = []
+	additionalPropsNode: I32 = -1
+	additionalAlwaysFail: Bool = false
+	minProperties: I64 = -1
+	maxProperties: I64 = -1
+	propertyNamesNode: I32 = -1
+	patternProps: List[PatternProp] = []
+	depRequired: List[DepReq] = []
+	depSchemas: List[DepSchema] = []
+}
+
+struct CombRule {
+	allOf: List[I32] = []
+	anyOf: List[I32] = []
+	oneOf: List[I32] = []
+	notNode: I32 = -1
+	ifNode: I32 = -1
+	thenNode: I32 = -1
+	elseNode: I32 = -1
+}
+
+/// Immutable compiled schema: flat node arena plus precompiled regex patterns and compact fast tables.
 /// After compilation it contains no mutable state and can be shared across coroutines without locks.
 pub struct CompiledSchema {
 	pub nodes: List[SchemaNode] = []
 	pub regexes: List[regex.Regex] = []
 	fastRegexes: List[?FastRegex] = []
+	fastNodes: List[FastNode] = []
+	numRules: List[NumRule] = []
+	strRules: List[StrRule] = []
+	arrRules: List[ArrRule] = []
+	objRules: List[ObjRule] = []
+	combRules: List[CombRule] = []
+	strEnums: List[List[String]] = []
 	pub root: I32 = 0
 	pub limits: SchemaLimits = SchemaLimits{}
 }

@@ -231,8 +231,28 @@ def Compiler {
 		var node = inNode
 		node.prefixItems = try self.CompileIdList(m, "prefixItems", base, pointer, depth, true)
 		if let .Some(iv) = m.Get("items") {
-			let childPtr = pointer + "/items"
-			node.itemsNode = try self.CompileChild(iv, base, childPtr, depth + 1)
+			match iv {
+				.Arr(_) => {
+					// Draft-07 tuple validation: `items` array maps to `prefixItems` when `prefixItems` is absent.
+					if node.prefixItems.Len() == 0 {
+						node.prefixItems = try self.CompileIdList(m, "items", base, pointer, depth, true)
+					} else {
+						return .Err(SchemaError{
+							kind: .InvalidSchema
+							message: "items must be a schema when prefixItems is also present"
+							path: key + "/items"
+						})
+					}
+					if let .Some(aiv) = m.Get("additionalItems") {
+						let addPtr = pointer + "/additionalItems"
+						node.itemsNode = try self.CompileChild(aiv, base, addPtr, depth + 1)
+					}
+				}
+				_ => {
+					let childPtr = pointer + "/items"
+					node.itemsNode = try self.CompileChild(iv, base, childPtr, depth + 1)
+				}
+			}
 		}
 		let minItemsB = try ReadNonNegIntKeyword(m, "minItems", key)
 		if minItemsB.present {
@@ -472,6 +492,57 @@ def Compiler {
 						kind: .InvalidSchema
 						message: "dependentSchemas must be an object"
 						path: key + "/dependentSchemas"
+					})
+				}
+			}
+		}
+		if let .Some(depv) = m.Get("dependencies") {
+			// Draft-07 `dependencies`: array values map to `dependentRequired`, schemas map to `dependentSchemas`.
+			match depv {
+				.Obj(deps) => {
+					let ks = deps.Keys()
+					ks.Sort()
+					var ki = 0
+					for ki < ks.Len() {
+						let k = ks[ki]
+						let dv = match deps.Get(k) {
+							.Some(x) => x
+							.None => json.Value.Null
+						}
+						match dv {
+							.Arr(items) => {
+								let names: List[String] = []
+								var ii = 0
+								for ii < items.Len() {
+									let nm = match items[ii] {
+										.Str(s) => s
+										_ => {
+											return .Err(SchemaError{
+												kind: .InvalidSchema
+												message: "dependencies array entries must be strings"
+												path: key + "/dependencies"
+											})
+										}
+									}
+									names.Push(nm)
+									ii += 1
+								}
+								node.depRequired.Push(DepReq{ key: k; required: names })
+							}
+							_ => {
+								let childPtr = AppendSeg(AppendSeg(pointer, "dependencies"), k)
+								let childId = try self.CompileChild(dv, base, childPtr, depth + 1)
+								node.depSchemas.Push(DepSchema{ key: k; node: childId })
+							}
+						}
+						ki += 1
+					}
+				}
+				_ => {
+					return .Err(SchemaError{
+						kind: .InvalidSchema
+						message: "dependencies must be an object"
+						path: key + "/dependencies"
 					})
 				}
 			}

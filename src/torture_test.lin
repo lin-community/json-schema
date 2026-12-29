@@ -1,0 +1,197 @@
+//! Draft 2020-12 & Draft-07 specification torture suite and DoS depth guard tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.json
+import std.strings
+import std.testing
+
+fun TortureCompile(t: ^testing.Test, schemaJson: String) -> CompiledSchema {
+	match Compile(schemaJson) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("torture compile failed: " + e.ToString() + " schema=" + schemaJson)
+			CompiledSchema{}
+		}
+	}
+}
+
+fun TortureValid(t: ^testing.Test, c: CompiledSchema, inst: String, msg: String) {
+	let r = t.AssertOk(ValidateJson(c, inst))
+	t.Assert(r.valid, msg + " (errors=" + r.errors.Len().ToString() + ")")
+}
+
+fun TortureInvalid(t: ^testing.Test, c: CompiledSchema, inst: String, msg: String) {
+	let r = t.AssertOk(ValidateJson(c, inst))
+	t.Assert(!r.valid && r.errors.Len() > 0, msg)
+}
+
+@Test
+fun TestTortureRefRecursiveAndCyclicDosGuards(t: ^testing.Test) {
+	// 1. Direct & mutual cyclic $ref chains fail closed at compile time (CycleDetected).
+	let directCycles: List[String] = [
+		##"{"$ref":"#"}"##,
+		##"{"$defs":{"a":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"}"##,
+		##"{"definitions":{"a":{"$ref":"#/definitions/b"},"b":{"$ref":"#/definitions/a"}},"$ref":"#/definitions/a"}"##,
+		##"{"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/c"},"c":{"$ref":"#/$defs/d"},"d":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"}"##,
+	]
+	for sc in directCycles {
+		match Compile(sc) {
+			.Ok(_) => t.Fail("cyclic $ref must not compile: " + sc)
+			.Err(e) => t.Assert(e.kind == .CycleDetected, "expected CycleDetected, got " + e.ToString())
+		}
+	}
+
+	// 2. Indirect combinator cycles fail closed at validation time (never stack overflow).
+	let indirectCycles: List[String] = [
+		##"{"$defs":{"a":{"allOf":[{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##,
+		##"{"$defs":{"a":{"anyOf":[{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##,
+		##"{"$defs":{"a":{"oneOf":[{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##,
+		##"{"$defs":{"a":{"not":{"$ref":"#/$defs/a"}}},"$ref":"#/$defs/a"}"##,
+		##"{"$defs":{"a":{"if":{"$ref":"#/$defs/a"},"then":true,"else":false}},"$ref":"#/$defs/a"}"##,
+	]
+	let tight = ValidateOptions{
+		failFast: false
+		limits: SchemaLimits{ maxEvalDepth: 24; maxRefHops: 16 }
+	}
+	for sc in indirectCycles {
+		let c = TortureCompile(t, sc)
+		match ValidateJsonWith(c, "42", tight) {
+			.Ok(_) => t.Fail("indirect cyclic $ref must fail closed: " + sc)
+			.Err(e) => t.Assert(e.kind == .LimitExceeded || e.kind == .CycleDetected, "got " + e.ToString())
+		}
+	}
+
+	// 3. Valid recursive binary tree schema with bounded depth vs over-depth DoS instance.
+	let treeSchema = TortureCompile(
+		t,
+		##"{"$defs":{"tree":{"type":"object","required":["v"],"properties":{"v":{"type":"integer"},"l":{"$ref":"#/$defs/tree"},"r":{"$ref":"#/$defs/tree"}},"additionalProperties":false}},"$ref":"#/$defs/tree"}"##,
+	)
+	TortureValid(t, treeSchema, #"{"v":1,"l":{"v":2},"r":{"v":3,"l":{"v":4}}}"#, "valid recursive tree")
+	TortureInvalid(t, treeSchema, #"{"v":1,"l":{"v":"bad"}}"#, "type error deep in recursive tree")
+	TortureInvalid(t, treeSchema, #"{"v":1,"extra":true}"#, "additionalProperties false in recursive tree")
+
+	// Programmatically constructed deep tree exceeding maxEvalDepth (bypasses JSON parser depth check).
+	var deepVal = json.Value.Obj(["v": json.Value.Int(0)])
+	var depth = 0
+	for depth < 40 {
+		let m: Map[String, json.Value] = [:]
+		m.Set("v", json.Value.Int(depth + 1))
+		m.Set("l", deepVal)
+		deepVal = json.Value.Obj(m)
+		depth += 1
+	}
+	match ValidateWith(treeSchema, deepVal, tight) {
+		.Ok(_) => t.Fail("deep in-memory recursive tree must hit LimitExceeded")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded, got " + e.ToString())
+	}
+
+	// 4. Draft 2020-12 $ref + sibling keywords collect errors from BOTH ref and siblings when failFast=false.
+	let sibSchema = TortureCompile(
+		t,
+		##"{"$defs":{"min5":{"type":"integer","minimum":5}},"$ref":"#/$defs/min5","multipleOf":3}"##,
+	)
+	let sibRes = t.AssertOk(ValidateJson(sibSchema, "4"))
+	t.Assert(!sibRes.valid, "4 fails both minimum:5 and multipleOf:3")
+	t.Equal(sibRes.errors.Len(), 2, "must collect both $ref and sibling keyword errors")
+}
+
+@Test
+fun TestTortureDraft2020AndDraft07CombinatorsAndObjects(t: ^testing.Test) {
+	// 1. oneOf / anyOf / allOf / not torture matrix
+	let oneOfC = TortureCompile(
+		t,
+		#"{"oneOf":[{"type":"integer","multipleOf":3},{"type":"integer","multipleOf":5},{"type":"string","minLength":3}]}"#,
+	)
+	TortureValid(t, oneOfC, "9", "matches only multipleOf 3")
+	TortureValid(t, oneOfC, "10", "matches only multipleOf 5")
+	TortureValid(t, oneOfC, #""abc""#, "matches only string minLength 3")
+	TortureInvalid(t, oneOfC, "15", "matches BOTH 3 and 5 -> oneOf fails")
+	TortureInvalid(t, oneOfC, "7", "matches 0 branches -> oneOf fails")
+	TortureInvalid(t, oneOfC, #""ab""#, "matches 0 branches -> oneOf fails")
+
+	let comboC = TortureCompile(
+		t,
+		#"{"allOf":[{"type":"object","required":["kind"]},{"anyOf":[{"properties":{"kind":{"const":"a"},"a":{"type":"integer"}},"required":["a"]},{"properties":{"kind":{"const":"b"},"b":{"type":"string"}},"required":["b"]}]},{"not":{"properties":{"forbidden":{"const":true}},"required":["forbidden"]}}]}"#,
+	)
+	TortureValid(t, comboC, #"{"kind":"a","a":1}"#, "valid branch a")
+	TortureValid(t, comboC, #"{"kind":"b","b":"ok"}"#, "valid branch b")
+	TortureInvalid(t, comboC, #"{"kind":"a"}"#, "missing required a")
+	TortureInvalid(t, comboC, #"{"kind":"a","a":1,"forbidden":true}"#, "blocked by not")
+	TortureValid(t, comboC, #"{"kind":"a","a":1,"forbidden":false}"#, "not branch does not match when false")
+
+	// 2. additionalProperties: false with properties + patternProperties
+	let closedC = TortureCompile(
+		t,
+		#"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"patternProperties":{"^x-[a-z]+$":{"type":"string"}},"additionalProperties":false}"#,
+	)
+	TortureValid(t, closedC, #"{"id":1,"x-trace":"ok"}"#, "declared + patternProperties allowed")
+	TortureInvalid(t, closedC, #"{"id":1,"x-trace":123}"#, "patternProperty type checked")
+	TortureInvalid(t, closedC, #"{"id":1,"y-trace":"nope"}"#, "unmatched key rejected by additionalProperties:false")
+	TortureInvalid(t, closedC, #"{"x-trace":"ok"}"#, "missing required id")
+
+	// 3. Draft-07 tuple `items` array + `additionalItems: false` + `dependencies` + `definitions`
+	let d07Tuple = TortureCompile(
+		t,
+		##"{"definitions":{"pos":{"type":"integer","minimum":1}},"type":"array","items":[{"$ref":"#/definitions/pos"},{"type":"string"}],"additionalItems":false}"##,
+	)
+	TortureValid(t, d07Tuple, #"[1,"ok"]"#, "exact Draft-07 tuple")
+	TortureValid(t, d07Tuple, "[1]", "short prefix tuple allowed")
+	TortureInvalid(t, d07Tuple, #"[0,"ok"]"#, "prefix item 0 fails minimum")
+	TortureInvalid(t, d07Tuple, #"[1,"ok",true]"#, "extra item rejected by additionalItems:false")
+
+	let d07Deps = TortureCompile(
+		t,
+		#"{"type":"object","dependencies":{"card":["billing","cvv"],"vip":{"properties":{"tier":{"enum":["gold","platinum"]}},"required":["tier"]}}}"#,
+	)
+	TortureValid(t, d07Deps, #"{"card":"4111","billing":"NY","cvv":"123"}"#, "Draft-07 array dependency satisfied")
+	TortureInvalid(t, d07Deps, #"{"card":"4111","billing":"NY"}"#, "Draft-07 array dependency missing cvv")
+	TortureValid(t, d07Deps, #"{"vip":true,"tier":"gold"}"#, "Draft-07 schema dependency satisfied")
+	TortureInvalid(t, d07Deps, #"{"vip":true,"tier":"bronze"}"#, "Draft-07 schema dependency failed")
+}
+
+@Test
+fun TestTortureNumbersUtf8CodepointsEnumConstAndUniqueItems(t: ^testing.Test) {
+	// 1. Numeric boundaries: minimum / exclusiveMinimum / maximum / exclusiveMaximum / multipleOf
+	let numC = TortureCompile(t, #"{"type":"number","exclusiveMinimum":0,"maximum":10,"multipleOf":0.25}"#)
+	TortureInvalid(t, numC, "0", "exclusiveMinimum rejects 0")
+	TortureInvalid(t, numC, "0.0", "exclusiveMinimum rejects 0.0")
+	TortureValid(t, numC, "0.25", "smallest valid step")
+	TortureValid(t, numC, "10", "maximum inclusive accepts 10")
+	TortureValid(t, numC, "10.0", "maximum inclusive accepts 10.0")
+	TortureInvalid(t, numC, "10.25", "exceeds maximum")
+	TortureInvalid(t, numC, "0.3", "not a multiple of 0.25")
+
+	let bigIntC = TortureCompile(t, #"{"type":"integer","minimum":9007199254740993,"multipleOf":1}"#)
+	TortureValid(t, bigIntC, "9007199254740993", "exact I64 above 2^53")
+	TortureInvalid(t, bigIntC, "9007199254740992", "exact I64 1 below minimum above 2^53")
+
+	// 2. UTF-8 codepoints vs bytes torture (1B ASCII, 2B Latin, 3B CJK, 4B Emoji)
+	let lenC = TortureCompile(t, #"{"type":"string","minLength":4,"maxLength":4}"#)
+	// "aé中🚀" is 1 + 2 + 3 + 4 = 10 UTF-8 bytes, but exactly 4 Unicode codepoints!
+	TortureValid(t, lenC, #""aé中🚀""#, "4 UTF-8 codepoints across 10 UTF-8 bytes")
+	TortureValid(t, lenC, #""a\u00e9\u4e2d\uD83D\uDE80""#, "4 codepoints via JSON \\u + surrogate pair")
+	TortureValid(t, lenC, #""你好世界""#, "4 CJK codepoints across 12 UTF-8 bytes")
+	TortureValid(t, lenC, #""😀🚀🔥✨""#, "4 emoji codepoints across 16 UTF-8 bytes")
+	TortureInvalid(t, lenC, #""你好世""#, "3 CJK codepoints (9 bytes) must fail minLength:4")
+	TortureInvalid(t, lenC, #""😀🚀🔥✨!""#, "5 codepoints must fail maxLength:4")
+
+	// 3. enum & const deep equality (numeric equivalence, object key order, bool != int)
+	let enumC = TortureCompile(t, #"{"enum":[0,false,null,{"a":1,"b":[2,3]}]}"#)
+	TortureValid(t, enumC, "0.0", "0.0 equals 0")
+	TortureValid(t, enumC, "false", "false matches false")
+	TortureValid(t, enumC, #"{"b":[2.0,3],"a":1.0}"#, "key order & float/int deep equality")
+	TortureInvalid(t, enumC, "true", "true not in enum")
+	TortureInvalid(t, enumC, #""0""#, "string 0 != int 0")
+
+	let constC = TortureCompile(t, #"{"const":{"k":[1,true,null]}}"#)
+	TortureValid(t, constC, #"{"k":[1.0,true,null]}"#, "const deep equality")
+	TortureInvalid(t, constC, #"{"k":[1,1,null]}"#, "1 != true in const")
+
+	// 4. uniqueItems deep equality & non-collision
+	let uniqC = TortureCompile(t, #"{"type":"array","uniqueItems":true}"#)
+	TortureValid(t, uniqC, #"[0,false,null,"0",[],{}]"#, "distinct JSON types are unique")
+	TortureInvalid(t, uniqC, "[1,1.0]", "1 and 1.0 are duplicates")
+	TortureInvalid(t, uniqC, #"[[1,{"a":2,"b":3}],[1.0,{"b":3.0,"a":2}]]"#, "nested deep duplicate detected")
+	TortureValid(t, uniqC, #"[[1,{"a":2}],[1,{"a":3}]]"#, "distinct nested objects are unique")
+}

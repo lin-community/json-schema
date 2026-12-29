@@ -170,6 +170,7 @@ fun TestScalingLinearArrayValidation(t: ^testing.Test) {
 }
 
 @Test
+@When(BuildTarget.HAS_THREADS)
 fun TestConcurrentSharedCompiledSchemaRace(t: ^testing.Test) {
 	let compiled = t.AssertOk(Compile(RACE_SCHEMA))
 	let validJson = BuildUsersArrayJson(8, 0, 0)

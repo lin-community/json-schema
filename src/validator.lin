@@ -230,7 +230,10 @@ def Eval {
 			}
 			let ok = self.EvalNode(node.refNode, value, depth + 1, refHops + 1)
 			if !ok {
-				return false
+				valid = false
+				if self.halted || self.limitHit {
+					return false
+				}
 			}
 		}
 		if node.alwaysFail {

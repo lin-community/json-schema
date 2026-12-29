@@ -247,8 +247,12 @@ fun FloatEqualsInt(f: F64, i: I64) -> Bool {
 	f as I64 == i
 }
 
-/// Deep JSON value equality: numeric `1` equals `1.0`, object key order is ignored.
-pub fun JsonDeepEqual(a: json.Value, b: json.Value) -> Bool {
+const MAX_DEEP_VALUE_DEPTH: I64 = 256
+
+fun JsonDeepEqualDepth(a: json.Value, b: json.Value, depth: I64) -> Bool {
+	if depth > MAX_DEEP_VALUE_DEPTH {
+		return false
+	}
 	match a {
 		.Null => {
 			match b {
@@ -290,7 +294,7 @@ pub fun JsonDeepEqual(a: json.Value, b: json.Value) -> Bool {
 					}
 					var i = 0
 					for i < xs.Len() {
-						if !JsonDeepEqual(xs[i], ys[i]) {
+						if !JsonDeepEqualDepth(xs[i], ys[i], depth + 1) {
 							return false
 						}
 						i += 1
@@ -316,7 +320,7 @@ pub fun JsonDeepEqual(a: json.Value, b: json.Value) -> Bool {
 						}
 						match ym.Get(k) {
 							.Some(yv) => {
-								if !JsonDeepEqual(xv, yv) {
+								if !JsonDeepEqualDepth(xv, yv, depth + 1) {
 									return false
 								}
 							}
@@ -334,7 +338,16 @@ pub fun JsonDeepEqual(a: json.Value, b: json.Value) -> Bool {
 	}
 }
 
-fun AppendCanonicalValue(sb: StringBuilder, v: json.Value) {
+/// Deep JSON value equality: numeric `1` equals `1.0`, object key order is ignored.
+pub fun JsonDeepEqual(a: json.Value, b: json.Value) -> Bool {
+	JsonDeepEqualDepth(a, b, 0)
+}
+
+fun AppendCanonicalValue(sb: StringBuilder, v: json.Value, depth: I64) {
+	if depth > MAX_DEEP_VALUE_DEPTH {
+		sb.Append("!;")
+		return
+	}
 	match v {
 		.Null => sb.Append("n;")
 		.Bool(b) => {
@@ -377,7 +390,7 @@ fun AppendCanonicalValue(sb: StringBuilder, v: json.Value) {
 			sb.Append("[")
 			var i = 0
 			for i < items.Len() {
-				AppendCanonicalValue(sb, items[i])
+				AppendCanonicalValue(sb, items[i], depth + 1)
 				i += 1
 			}
 			sb.Append("]")
@@ -399,7 +412,7 @@ fun AppendCanonicalValue(sb: StringBuilder, v: json.Value) {
 					.Some(x) => x
 					.None => json.Value.Null
 				}
-				AppendCanonicalValue(sb, val)
+				AppendCanonicalValue(sb, val, depth + 1)
 				i += 1
 			}
 			sb.Append("}")
@@ -410,7 +423,7 @@ fun AppendCanonicalValue(sb: StringBuilder, v: json.Value) {
 /// Deterministic 64-bit hash compatible with `JsonDeepEqual` (equal values hash equally).
 pub fun JsonValueHash(v: json.Value) -> U64 {
 	let sb = StringBuilder.WithCapacity(64)
-	AppendCanonicalValue(sb, v)
+	AppendCanonicalValue(sb, v, 0)
 	let key = sb.Build()
 	let bytes = key.Bytes()
 	hash.Fnv1a64(bytes)

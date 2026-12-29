@@ -27,6 +27,9 @@ fun ValueMatchesType(mask: U32, value: json.Value) -> Bool {
 /// Compares I64 `i` against F64 `f`, returning -1, 0, or 1.
 @NoGC
 fun CmpIntF64(i: I64, f: F64) -> I64 {
+	if math.IsNaN(f) {
+		return -1
+	}
 	let limit = 9223372036854775808.0
 	if f >= limit {
 		return -1

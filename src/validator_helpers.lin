@@ -1,0 +1,315 @@
+//! Pure value predicates, numeric bound/multipleOf helpers, UTF-8 codepoint counting, and duplicate detection.
+
+import core.math
+import core.simd as simd
+import std.json
+
+@Inline
+@NoGC
+fun ValueMatchesType(mask: U32, value: json.Value) -> Bool {
+	match value {
+		.Null => (mask & 1u32) != 0u32
+		.Bool(_) => (mask & 2u32) != 0u32
+		.Obj(_) => (mask & 4u32) != 0u32
+		.Arr(_) => (mask & 8u32) != 0u32
+		.Str(_) => (mask & 64u32) != 0u32
+		.Int(_) => (mask & 48u32) != 0u32
+		.Float(f) => {
+			if (mask & 16u32) != 0u32 {
+				return true
+			}
+			if (mask & 32u32) != 0u32 {
+				return math.IsFinite(f) && math.Trunc(f) == f
+			}
+			false
+		}
+	}
+}
+
+/// Compares I64 `i` against F64 `f`, returning -1, 0, or 1.
+@NoGC
+fun CmpIntF64(i: I64, f: F64) -> I64 {
+	if math.IsNaN(f) {
+		return -1
+	}
+	let limit = 9223372036854775808.0
+	if f >= limit {
+		return -1
+	}
+	if f < -limit {
+		return 1
+	}
+	if f == -limit {
+		let minI: I64 = -9223372036854775807 - 1
+		if i < minI {
+			return -1
+		}
+		if i > minI {
+			return 1
+		}
+		return 0
+	}
+	let fi = f as I64
+	if i < fi {
+		return -1
+	}
+	if i > fi {
+		return 1
+	}
+	let frac = f - fi as F64
+	if frac > 0.0 {
+		return -1
+	}
+	if frac < 0.0 {
+		return 1
+	}
+	0
+}
+
+@NoGC
+fun CmpNumberToBound(isInt: Bool, iv: I64, fv: F64, boundIsInt: Bool, boundInt: I64, boundF: F64) -> I64 {
+	if isInt && boundIsInt {
+		if iv < boundInt {
+			return -1
+		}
+		if iv > boundInt {
+			return 1
+		}
+		return 0
+	}
+	if isInt && !boundIsInt {
+		return CmpIntF64(iv, boundF)
+	}
+	if !isInt && boundIsInt {
+		return -CmpIntF64(boundInt, fv)
+	}
+	if fv < boundF {
+		return -1
+	}
+	if fv > boundF {
+		return 1
+	}
+	0
+}
+
+@NoGC
+fun IsMultipleOfRule(isInt: Bool, iv: I64, fv: F64, nr: NumRule) -> Bool {
+	if nr.multipleOfIsInt {
+		if isInt {
+			let m = nr.multipleOfInt
+			if m <= 0 {
+				return false
+			}
+			return iv % m == 0
+		}
+		if !math.IsFinite(fv) || math.Trunc(fv) != fv {
+			return false
+		}
+		let m = nr.multipleOfF
+		if !(m > 0.0) {
+			return false
+		}
+		if fv == 0.0 {
+			return true
+		}
+		let q = fv / m
+		if !math.IsFinite(q) {
+			return false
+		}
+		if q == 0.0 {
+			return false
+		}
+		let nearest = math.Round(q)
+		return math.Abs(q - nearest) <= 1e-12 * math.Abs(q)
+	}
+	let m = nr.multipleOfF
+	if !(m > 0.0) {
+		return false
+	}
+	let x = if isInt { iv as F64 } else { fv }
+	if !math.IsFinite(x) {
+		return false
+	}
+	if x == 0.0 {
+		return true
+	}
+	let q = x / m
+	if !math.IsFinite(q) {
+		return false
+	}
+	if q == 0.0 {
+		return false
+	}
+	let nearest = math.Round(q)
+	math.Abs(q - nearest) <= 1e-12 * math.Abs(q)
+}
+
+/// Fast `@NoGC` UTF-8 codepoint counter with pin-free short-string path and 16-byte SIMD ASCII fast path.
+@NoGC
+fun CountCodePoints(s: String) -> I64 {
+	let n = s.Len()
+	if n == 0 {
+		return 0
+	}
+	var count: I64 = 0
+	if n < 16 {
+		var i = 0
+		for i < n {
+			if (s.ByteAt(i) & 0xC0u8) != 0x80u8 {
+				count += 1
+			}
+			i += 1
+		}
+		return count
+	}
+	fixed (s) {
+		// SAFETY: `s` is pinned for `n >= 16` readable bytes; SIMD loop checks `n - i >= 16`.
+		unsafe {
+			let sp = s.AsPtr()
+			var i = 0
+			let hiMask = simd.U8x16.Splat(0x80u8)
+			let zero = simd.U8x16.Zero()
+			for n - i >= 16 {
+				let v = simd.U8x16.Load(sp + i)
+				if v.BitAnd(hiMask).EqMask(zero) == 0xFFFFu32 {
+					count += 16
+				} else {
+					var k = 0
+					for k < 16 {
+						if (*(sp + i + k) & 0xC0u8) != 0x80u8 {
+							count += 1
+						}
+						k += 1
+					}
+				}
+				i += 16
+			}
+			for i < n {
+				if (*(sp + i) & 0xC0u8) != 0x80u8 {
+					count += 1
+				}
+				i += 1
+			}
+		}
+	}
+	count
+}
+
+fun HasDuplicateItemsGeneral(items: List[json.Value]) -> Bool {
+	let n = items.Len()
+	let buckets = Map[U64, List[I64]].WithCapacity(n)
+	var i = 0
+	for i < n {
+		let h = JsonValueHash(items[i])
+		match buckets.Get(h) {
+			.Some(indices) => {
+				var j = 0
+				for j < indices.Len() {
+					if JsonDeepEqual(items[indices[j]], items[i]) {
+						return true
+					}
+					j += 1
+				}
+				indices.Push(i)
+			}
+			.None => {
+				let fresh = List[I64].WithCapacity(2)
+				fresh.Push(i)
+				buckets.Set(h, fresh)
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+fun HasDuplicateItems(items: List[json.Value]) -> Bool {
+	let n = items.Len()
+	if n <= 1 {
+		return false
+	}
+	// Zero-allocation pairwise check for small arrays (<= 8 elements).
+	if n <= 8 {
+		var i = 0
+		for i < n {
+			var j = i + 1
+			for j < n {
+				if JsonDeepEqual(items[i], items[j]) {
+					return true
+				}
+				j += 1
+			}
+			i += 1
+		}
+		return false
+	}
+	// Fast path for homogeneous string arrays (common for `tags`, `ids`, `scopes`).
+	if let .Str(firstStr) = items[0] {
+		let seen = Map[String, Bool].WithCapacity(n)
+		seen.Set(firstStr, true)
+		var i = 1
+		var allStrings = true
+		for i < n {
+			match items[i] {
+				.Str(s) => {
+					if seen.Has(s) {
+						return true
+					}
+					seen.Set(s, true)
+				}
+				_ => {
+					allStrings = false
+					break
+				}
+			}
+			i += 1
+		}
+		if allStrings {
+			return false
+		}
+	}
+	// Fast path for homogeneous integer arrays (common for `ids`).
+	if let .Int(firstInt) = items[0] {
+		let seen = Map[I64, Bool].WithCapacity(n)
+		seen.Set(firstInt, true)
+		var i = 1
+		var allInts = true
+		for i < n {
+			match items[i] {
+				.Int(v) => {
+					if seen.Has(v) {
+						return true
+					}
+					seen.Set(v, true)
+				}
+				_ => {
+					allInts = false
+					break
+				}
+			}
+			i += 1
+		}
+		if allInts {
+			return false
+		}
+	}
+	HasDuplicateItemsGeneral(items)
+}
+
+fun FindPropInSorted(props: List[PropEntry], key: String) -> I32 {
+	var lo: I64 = 0
+	var hi: I64 = props.Len() - 1
+	for lo <= hi {
+		let mid = lo + (hi - lo) / 2
+		let pk = props[mid].key
+		if pk == key {
+			return props[mid].node
+		}
+		if pk < key {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	-1
+}

@@ -50,20 +50,35 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache .
+
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed .
 
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race .
 
-      - name: Pure-Lin boundary scan
+      - name: Pure-Lin & file-size check
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if grep -RIn --include='*.lin' -E 'import (std|core)\.ffi|@Extern|@Link' src/*.lin | grep -v '_test\.lin' | grep -q .; then
-            echo "forbidden ffi marker found in non-test source" >&2
-            exit 1
-          fi
+          python3 - <<'PY'
+          import pathlib, re, sys
+          bad = []
+          for p in sorted(pathlib.Path("src").glob("*.lin")):
+              if p.name.endswith("_test.lin"):
+                  continue
+              lines = p.read_text(encoding="utf-8").splitlines()
+              if len(lines) > 600:
+                  bad.append(f"{p}: {len(lines)} lines > 600")
+              for i, line in enumerate(lines, 1):
+                  if re.search(r'\bimport\s+(std|core)\.ffi\b|@Extern\b|@Link\b', line):
+                      bad.append(f"{p}:{i}: forbidden FFI in pure-Lin non-test file")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          PY

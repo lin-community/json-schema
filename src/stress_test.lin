@@ -7,9 +7,6 @@ import std.time
 
 const USER_SCHEMA: String = #"{"type":"array","maxItems":20000,"items":{"type":"object","required":["id","name","email","role","age","address"],"properties":{"id":{"type":"integer","minimum":1,"maximum":1000000},"name":{"type":"string","minLength":2,"maxLength":40},"email":{"type":"string","pattern":"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$"},"role":{"enum":["admin","user","guest"]},"age":{"type":"integer","minimum":18,"maximum":120},"address":{"type":"object","required":["city","zip"],"properties":{"city":{"type":"string","minLength":2},"zip":{"type":"string","minLength":5,"maxLength":5}},"additionalProperties":false}},"additionalProperties":false}}"#
 
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-062
-const RACE_SCHEMA: String = #"{"type":"array","maxItems":20000,"items":{"type":"object","required":["id","name","email","role","age","address"],"properties":{"id":{"type":"integer","minimum":1,"maximum":1000000},"name":{"type":"string","minLength":2,"maxLength":40},"email":{"type":"string","minLength":15,"maxLength":120},"role":{"enum":["admin","user","guest"]},"age":{"type":"integer","minimum":18,"maximum":120},"address":{"type":"object","required":["city","zip"],"properties":{"city":{"type":"string","minLength":2},"zip":{"type":"string","minLength":5,"maxLength":5}},"additionalProperties":false}},"additionalProperties":false}}"#
-
 const SIMPLE_ARRAY_SCHEMA: String = #"{"type":"array","items":{"type":"object","required":["id","name","email","role","age"],"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string","minLength":2,"maxLength":40},"email":{"type":"string","pattern":"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$"},"role":{"enum":["admin","user","guest"]},"age":{"type":"integer","minimum":18,"maximum":120}},"additionalProperties":false}}"#
 
 fun AppendValidUserJson(sb: StringBuilder, i: I64) {
@@ -172,7 +169,7 @@ fun TestScalingLinearArrayValidation(t: ^testing.Test) {
 @Test
 @When(BuildTarget.HAS_THREADS)
 fun TestConcurrentSharedCompiledSchemaRace(t: ^testing.Test) {
-	let compiled = t.AssertOk(Compile(RACE_SCHEMA))
+	let compiled = t.AssertOk(Compile(USER_SCHEMA))
 	let validJson = BuildUsersArrayJson(8, 0, 0)
 	let invalidJson = BuildUsersArrayJson(8, 2, 3)
 	let validVal = t.AssertOk(json.Parse(validJson))

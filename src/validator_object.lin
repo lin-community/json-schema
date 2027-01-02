@@ -1,0 +1,282 @@
+//! Object keyword validation (`properties`, `required`, `additionalProperties`, `patternProperties`, dependencies).
+
+import std.json
+
+def Eval {
+	fun CheckObject(var self, nodeId: I32, objIdx: I32, m: Map[String, json.Value], depth: I64) -> Bool {
+		let objIdx64 = objIdx as I64
+		let orule = self.objRules[objIdx64]
+		var valid = true
+		let n = m.Len()
+		if orule.minProperties >= 0 && n < orule.minProperties {
+			self.AddNodeError(
+				nodeId,
+				"/minProperties",
+				"minProperties",
+				"object has fewer properties than minProperties",
+			)
+			valid = false
+			if self.halted || (self.failFast && self.suppress > 0) {
+				return false
+			}
+		}
+		if orule.maxProperties >= 0 && n > orule.maxProperties {
+			self.AddNodeError(
+				nodeId,
+				"/maxProperties",
+				"maxProperties",
+				"object has more properties than maxProperties",
+			)
+			valid = false
+			if self.halted || (self.failFast && self.suppress > 0) {
+				return false
+			}
+		}
+		// Check required keys not listed in `properties`.
+		var eri = 0
+		for eri < orule.extraRequired.Len() {
+			let req = orule.extraRequired[eri]
+			if !m.Has(req) {
+				self.AddNodeError(nodeId, "/required", "required", "missing required property '" + req + "'")
+				valid = false
+				if self.halted || (self.failFast && self.suppress > 0) {
+					return false
+				}
+			}
+			eri += 1
+		}
+
+		if orule.patternProps.Len() == 0 && orule.propertyNamesNode < 0 {
+			// Fused schema-driven path (works for BOTH `failFast=false` AND `failFast=true`!):
+			// ONE `m.Get(pe.key)` checks both `required` presence AND validates the property schema!
+			var matchedCount: I64 = 0
+			var pi = 0
+			let reqLen = orule.reqProps.Len()
+			for pi < reqLen {
+				if self.halted || self.limitHit {
+					return false
+				}
+				let pe = orule.reqProps[pi]
+				match m.Get(pe.key) {
+					.Some(val) => {
+						matchedCount += 1
+						let ok = self.EvalWithReqProp(pe.node, val, objIdx64, pi, depth + 1)
+						if !ok {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
+					}
+					.None => {
+						self.AddNodeError(nodeId, "/required", "required", "missing required property '" + pe.key + "'")
+						valid = false
+						if self.halted || (self.failFast && self.suppress > 0) {
+							return false
+						}
+					}
+				}
+				pi += 1
+			}
+			let optLen = orule.optProps.Len()
+			pi = 0
+			for pi < optLen {
+				if self.halted || self.limitHit {
+					return false
+				}
+				let pe = orule.optProps[pi]
+				match m.Get(pe.key) {
+					.Some(val) => {
+						matchedCount += 1
+						let ok = self.EvalWithOptProp(pe.node, val, objIdx64, pi, depth + 1)
+						if !ok {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
+					}
+					.None => {}
+				}
+				pi += 1
+			}
+			if orule.additionalPropsNode >= 0 && matchedCount < n {
+				// O(1) reject for `additionalProperties: false` during boolean `IsValid` / `Probe`!
+				if orule.additionalAlwaysFail && (self.suppress > 0 || !self.trackPath) {
+					return false
+				}
+				let keys = m.Keys()
+				var ki = 0
+				for ki < keys.Len() {
+					if self.halted || self.limitHit {
+						return false
+					}
+					let key = keys[ki]
+					if FindPropInSorted(orule.allPropsSorted, key) < 0 {
+						let val = match m.Get(key) {
+							.Some(v) => v
+							.None => json.Value.Null
+						}
+						let ok = self.EvalWithKey(orule.additionalPropsNode, val, key, depth + 1)
+						if !ok {
+							valid = false
+							if self.halted || (self.failFast && self.suppress > 0) {
+								return false
+							}
+						}
+					}
+					ki += 1
+				}
+			}
+		} else {
+			if !self.CheckObjectGeneral(nodeId, orule, m, depth) {
+				valid = false
+				if self.halted || (self.failFast && self.suppress > 0) {
+					return false
+				}
+			}
+		}
+
+		var dri = 0
+		for dri < orule.depRequired.Len() {
+			let dr = orule.depRequired[dri]
+			if m.Has(dr.key) {
+				var qi = 0
+				for qi < dr.required.Len() {
+					let need = dr.required[qi]
+					if !m.Has(need) {
+						self.AddNodeError(
+							nodeId,
+							"/dependentRequired",
+							"dependentRequired",
+							"property '" + dr.key + "' requires '" + need + "'",
+						)
+						valid = false
+						if self.halted || (self.failFast && self.suppress > 0) {
+							return false
+						}
+					}
+					qi += 1
+				}
+			}
+			dri += 1
+		}
+		var dsi = 0
+		for dsi < orule.depSchemas.Len() {
+			let ds = orule.depSchemas[dsi]
+			if m.Has(ds.key) {
+				let ok = self.EvalNode(ds.node, json.Value.Obj(m), depth + 1, 0)
+				if !ok {
+					valid = false
+					if self.halted || (self.failFast && self.suppress > 0) {
+						return false
+					}
+				}
+			}
+			dsi += 1
+		}
+		valid
+	}
+
+	@Cold
+	fun CheckObjectGeneral(var self, nodeId: I32, orule: ObjRule, m: Map[String, json.Value], depth: I64) -> Bool {
+		var valid = true
+		var rpi = 0
+		for rpi < orule.reqProps.Len() {
+			let req = orule.reqProps[rpi].key
+			if !m.Has(req) {
+				self.AddNodeError(nodeId, "/required", "required", "missing required property '" + req + "'")
+				valid = false
+				if self.halted || (self.failFast && self.suppress > 0) {
+					return false
+				}
+			}
+			rpi += 1
+		}
+		let keys = m.Keys()
+		var ki = 0
+		for ki < keys.Len() {
+			if self.halted || self.limitHit {
+				return false
+			}
+			let key = keys[ki]
+			let val = match m.Get(key) {
+				.Some(v) => v
+				.None => json.Value.Null
+			}
+			var matched = false
+			if orule.allPropsSorted.Len() > 0 {
+				let propNode = FindPropInSorted(orule.allPropsSorted, key)
+				if propNode >= 0 {
+					matched = true
+					let ok = self.EvalWithKey(propNode, val, key, depth + 1)
+					if !ok {
+						valid = false
+						if self.halted || (self.failFast && self.suppress > 0) {
+							return false
+						}
+					}
+				}
+			}
+			var ppi = 0
+			for ppi < orule.patternProps.Len() {
+				let pp = orule.patternProps[ppi]
+				let ridx = pp.regexIdx as I64
+				var regexMatched = false
+				if ridx >= 0 && ridx < self.fastRegexes.Len() {
+					match self.fastRegexes[ridx] {
+						.Some(fr) => {
+							regexMatched = fr.IsMatch(key)
+						}
+						.None => {
+							if ridx < self.regexes.Len() {
+								regexMatched = self.regexes[ridx].IsMatch(key)
+							}
+						}
+					}
+				} else if ridx >= 0 && ridx < self.regexes.Len() {
+					regexMatched = self.regexes[ridx].IsMatch(key)
+				}
+				if regexMatched {
+					matched = true
+					let ok = self.EvalWithKey(pp.node, val, key, depth + 1)
+					if !ok {
+						valid = false
+						if self.halted || (self.failFast && self.suppress > 0) {
+							return false
+						}
+					}
+				}
+				ppi += 1
+			}
+			if !matched && orule.additionalPropsNode >= 0 {
+				let ok = self.EvalWithKey(orule.additionalPropsNode, val, key, depth + 1)
+				if !ok {
+					valid = false
+					if self.halted || (self.failFast && self.suppress > 0) {
+						return false
+					}
+				}
+			}
+			ki += 1
+		}
+		if orule.propertyNamesNode >= 0 {
+			var pni = 0
+			for pni < keys.Len() {
+				if self.halted || self.limitHit {
+					return false
+				}
+				let key = keys[pni]
+				let ok = self.EvalWithKey(orule.propertyNamesNode, json.Value.Str(key), key, depth + 1)
+				if !ok {
+					valid = false
+					if self.halted || (self.failFast && self.suppress > 0) {
+						return false
+					}
+				}
+				pni += 1
+			}
+		}
+		valid
+	}
+}
